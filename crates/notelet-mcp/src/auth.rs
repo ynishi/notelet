@@ -26,6 +26,14 @@
 //! the line and restart; the table is read once at startup and is not
 //! reloaded. Sharing one token between clients makes them
 //! indistinguishable in `updated_by`; give each client its own.
+//!
+//! There are no devices, no sessions and no connection limits. The
+//! principal is the token holder; where it connects from and how many
+//! connections it holds are outside the model. Tracking them would not keep
+//! any two sets of notes apart (that is a separate instance, see
+//! [Spaces](crate#spaces)) and would break ordinary use, such as several
+//! agent sessions on one token at once. Every token of a table reaches every
+//! note of the store; nothing finer exists.
 
 use std::collections::HashMap;
 use std::sync::Arc;

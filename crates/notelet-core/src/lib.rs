@@ -99,6 +99,10 @@
 //! If a need for one of these appears, the answer is usually a path
 //! convention or a second small tool, not a feature here.
 //!
+//! There is no namespace above the path: one store is one closed world of
+//! notes. Two sets of notes that must not mix live in two stores, not under
+//! two prefixes (`notelet-mcp` documents this as a space).
+//!
 //! The local file projection in `notelet-mcp` (`to_file`, `from_file` and the
 //! conflict file) is an I/O variant of get/put, not a model object, in the
 //! same way as `/ui`: the core knows nothing of it.
