@@ -39,22 +39,36 @@ When the operator sets `NOTELET_FILE_ROOT` (an existing directory, outside any r
 - `note_put { path, from_file: "work/doc.md", expected_version }` reads the new body from the file (give exactly one of `body` and `from_file`). Locking is unchanged; compare the answer's `sha256` with the file's.
 - When the put loses the lock, `on_conflict: "mark"` rewrites the file in git's marker form with line counts: `ours` is your file, `base` the version you read (when `note_history` still has it), `theirs` the current body. `note_restore { file, source: "ours" | "theirs" | "base" }` turns it back into one side, byte for byte, and answers `expected_version` (the theirs version, for the next put) and `section_version`. A file with notelet's own header lines is never put. See `notelet://guides/locking`.
 
+## Which space you are in
+
+Notes live in a **space**: a named, closed set of notes. Everything you read
+(`note_get`, `note_list`, `note_search`, `note_dump`, `note_history`) and write
+is in the one space your connection reaches, and the same path in another space
+is another, independent note. No tool takes a space: the operator decides it
+(by your token, or by how the server was started), and you cannot name another.
+`space_current` (no arguments) answers `{ "id": <n>, "name": "<name>" }`, so you
+can tell where you are. A write that answers `kind: "SpaceNotFound"` means the
+space itself is gone (it is not a missing note: do not create the note again);
+tell the operator.
+
 ## Bulk import and export
 
 Moving a whole file tree in or out is not done through MCP tools (it would
 pass every body through an agent's context). The operator runs the binary
-against the database instead:
+against the database instead, naming the space:
 
 ```
-notelet-mcp import <dir> [--prefix projects/x] [--dry-run]
-notelet-mcp export <dir> [--prefix projects/x]
+notelet-mcp import <dir> --space <name> [--prefix projects/x] [--dry-run]
+notelet-mcp export <dir> --space <name> [--prefix projects/x]
 ```
 
 `import` maps each file to `<prefix>/<path relative to dir>`, replaces
 existing notes at their current version (identical bodies are left
 alone), skips hidden files, symlinks, non-UTF-8 files and invalid paths,
 and prints `created / updated / unchanged / skipped / failed` counts.
-`export` writes every note to `<dir>/<path>`.
+`export` writes every note to `<dir>/<path>`. The space must exist; moving
+notes from one space to another is `export` then `import`, by hand (the
+originals' history stays in the space they left).
 
 ## References a human gives you
 
@@ -64,6 +78,8 @@ A person reading a note in the browser view can copy a reference and paste it to
 notelet:<path>@v<version>                              the whole note
 notelet:<path>@v<version>#L<first>-L<last> "<heading>"  one section
 ```
+
+A reference carries no space: it names the note at that path in the space you are in (`space_current`), so one pasted from another space may name another note or none.
 
 Lines are 1-based lines of the Markdown body exactly as `note_get` returns it (not of the rendered page). A section runs from its heading line to the line before the next heading of the same or a higher level, or to the last line. The quoted text is that heading line as written.
 
@@ -78,6 +94,6 @@ Its tools do not render, link, or structure notes. It does not know about users.
 It does not search with a query language or an index. If you need any of
 those, build them next to notelet on top of `note_dump`, not inside it.
 
-A human can read the store in a browser at `/ui/` on `serve` (read-only, HTTP Basic with a token as the password); it is a projection for people, not a tool, so agents keep using the tools above.
+A human can read a space in a browser at `/ui/s/<space>/` on `serve` (read-only, HTTP Basic with a token of that space as the password; a token of another space is refused); it is a projection for people, not a tool, so agents keep using the tools above.
 
 `note_put` and `note_append` record `updated_by`: the actor of the token the client authenticated with (one token per client, chosen by the operator), or the server's fallback name when the server runs without tokens or over stdio. You cannot set it yourself, and two clients sharing one token look the same. `note_delete` keeps the last writer's revision and does not name who deleted.

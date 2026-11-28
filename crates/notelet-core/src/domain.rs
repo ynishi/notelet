@@ -9,7 +9,9 @@ use crate::error::CoreError;
 /// A validated note path: slash-separated segments of `[A-Za-z0-9._-]`,
 /// no empty segment, no `.` or `..`, at most [`NotePath::MAX_LEN`] bytes.
 ///
-/// The path is the whole identity of a note. The tree it suggests
+/// The path is the identity of a note inside its space (a note is keyed by
+/// space and path; the path is never an attribute that changes, which is why
+/// it stays the key and gets no surrogate). The tree it suggests
 /// (`projects/<repo>/journal.md`) is a convention enforced by nothing but
 /// the prefix listing.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -74,6 +76,106 @@ fn check_segment(seg: &str, whole: &str) -> Result<(), CoreError> {
         )));
     }
     Ok(())
+}
+
+/// The name of a space: `[a-z0-9][a-z0-9-]{0,31}`, so one to
+/// [`SpaceName::MAX_LEN`] bytes of lowercase ASCII letters, digits and `-`,
+/// not starting with `-`.
+///
+/// The name is how people and configuration refer to a space; it is unique
+/// and can be changed by a rename, which is why it is not the identity (that
+/// is the [`SpaceId`]). This constructor is the only place that decides
+/// whether a string is a space name. The Postgres `CHECK` on `spaces.name`
+/// repeats the same rule as a last line of defence for the database, not as
+/// a second decision point: nothing builds a name from a database value
+/// without this constructor.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SpaceName(String);
+
+impl SpaceName {
+    /// Upper bound on the byte length of a name.
+    pub const MAX_LEN: usize = 32;
+
+    /// Validate `raw` as a space name; a failure is
+    /// [`CoreError::InvalidSpaceName`].
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        if raw.is_empty() {
+            return Err(CoreError::InvalidSpaceName("empty".into()));
+        }
+        if raw.len() > Self::MAX_LEN {
+            return Err(CoreError::InvalidSpaceName(format!(
+                "longer than {} bytes",
+                Self::MAX_LEN
+            )));
+        }
+        if let Some(c) = raw
+            .chars()
+            .find(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-'))
+        {
+            return Err(CoreError::InvalidSpaceName(format!(
+                "character {c:?} not allowed in {raw:?} (lowercase letters, digits and '-')"
+            )));
+        }
+        if raw.starts_with('-') {
+            return Err(CoreError::InvalidSpaceName(format!(
+                "{raw:?} must not start with '-'"
+            )));
+        }
+        Ok(Self(raw.to_string()))
+    }
+
+    /// The name as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume into the underlying string.
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Display for SpaceName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The identity of a space: a surrogate number the store assigns when the
+/// space is created and never changes, whatever the space is renamed to.
+///
+/// The core never makes one up. It has no invariant beyond "the store gave
+/// it out", so a transport that learns an id from another notelet may build
+/// one with [`SpaceId::new`]; that only names a space, it opens nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SpaceId(i64);
+
+impl SpaceId {
+    /// The id the store reported.
+    pub fn new(id: i64) -> Self {
+        Self(id)
+    }
+
+    /// The number.
+    pub fn get(self) -> i64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for SpaceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// A space as the store reports it: its identity and its current name. What
+/// a caller shows when it needs to say which space it is in. The name is
+/// current as of the call that returned the value; a rename afterwards does
+/// not change a value already handed out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Space {
+    pub id: SpaceId,
+    pub name: SpaceName,
 }
 
 /// Validate a listing prefix. A prefix is looser than a path: it may end in
@@ -595,6 +697,48 @@ mod tests {
 
     fn tail(l: Option<u32>, m: Option<u32>) -> Tail {
         Tail::new(l, m).unwrap()
+    }
+
+    #[test]
+    fn space_name_accepts_the_rule() {
+        for ok in [
+            "a",
+            "0",
+            "default",
+            "projects",
+            "a-b",
+            "a--b",
+            "9-",
+            "x".repeat(32).as_str(),
+        ] {
+            let n = SpaceName::parse(ok).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+            assert_eq!(n.as_str(), ok);
+            assert_eq!(n.to_string(), ok);
+        }
+    }
+
+    #[test]
+    fn space_name_rejects_what_the_rule_excludes() {
+        for bad in [
+            "",
+            "-a",
+            "-",
+            "A",
+            "aB",
+            "a_b",
+            "a b",
+            "a/b",
+            "a.b",
+            "\u{e9}",
+            "a\n",
+            " a",
+            &"x".repeat(33),
+        ] {
+            assert!(
+                matches!(SpaceName::parse(bad), Err(CoreError::InvalidSpaceName(_))),
+                "{bad:?} must be refused"
+            );
+        }
     }
 
     fn cut(body: &str, l: Option<u32>, m: Option<u32>) -> &str {

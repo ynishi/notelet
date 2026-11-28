@@ -9,7 +9,7 @@
       "name": "notelet-links",
       "source": "./plugins/notelet-links",
       "description": "Links to the notelet notes this session wrote, above the prompt and in /notes.",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "license": "MIT OR Apache-2.0",
       "homepage": "https://github.com/ynishi/notelet",
       "repository": "https://github.com/ynishi/notelet",

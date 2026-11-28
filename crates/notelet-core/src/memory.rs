@@ -1,9 +1,28 @@
-//! An in-memory [`NoteRepo`] for tests and dry runs. It mirrors the Postgres
-//! adapter's semantics (ordering by path, keyset paging, LIKE patterns,
-//! revision on replace and delete, no-op on an identical body) so the service tests exercise the same contract the
-//! binary will meet in production.
+//! An in-memory [`NoteRepo`] and [`Spaces`] for tests and dry runs. They
+//! mirror the Postgres adapter's semantics (ordering by path, keyset paging,
+//! LIKE patterns, revision on replace and delete, no-op on an identical
+//! body, spaces that own their notes) so the service tests exercise the same
+//! contract the binary will meet in production.
+//!
+//! **One map, keyed by (space, path)**, the same shape as the Postgres
+//! tables, not one map per space. With a map per space the proof that spaces
+//! do not mix would hold by construction and say nothing about the real
+//! adapter; with one map the bound repository's space id is what keeps them
+//! apart here as it is there, and the contract test (`contract_tests`,
+//! run against both adapters) has something to find. The revisions are one
+//! list tagged with the space.
+//!
+//! [`MemorySpaces`] hands out repositories bound to a space id. A repository
+//! whose space was deleted answers every write (`put`, `append`, `delete`, a
+//! replace or a delete of a note that went with the space included) with
+//! [`CoreError::SpaceNotFound`], checked before anything else, as the
+//! Postgres adapter does by locking the space's row first; reads come back
+//! empty. [`MemoryNoteRepo::default`] is a separate store with a single
+//! hidden space nobody can delete or list, for tests of code that needs "a
+//! `NoteRepo`" and no more; it is not made by [`Spaces::open`].
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -11,35 +30,182 @@ use tokio::sync::Mutex;
 
 use crate::domain::{
     DumpEntry, Field, Filter, FilterValue, Note, NoteMeta, NotePath, NoteView, Op, Page, PageOut,
-    Revision, RevisionMeta, SearchHit, Tail,
+    Revision, RevisionMeta, SearchHit, Space, SpaceId, SpaceName, Tail,
 };
 use crate::error::CoreError;
-use crate::port::{NoteRepo, PutResult};
+use crate::port::{NoteRepo, OpenSpace, PutResult, Spaces};
 
-/// Notes in a `BTreeMap` (so iteration is already ordered by path).
+/// The whole in-memory store: what Postgres keeps in three tables.
 #[derive(Default)]
-pub struct MemoryNoteRepo {
-    inner: Mutex<Inner>,
+struct State {
+    /// Last id handed out; ids start at 1 like an identity column.
+    last_id: i64,
+    spaces: BTreeMap<SpaceId, SpaceName>,
+    /// Keyed by (space, path), so iterating one space is a range scan
+    /// already ordered by path.
+    notes: BTreeMap<(SpaceId, String), Note>,
+    revisions: Vec<(SpaceId, Revision)>,
 }
 
-#[derive(Default)]
-struct Inner {
-    notes: BTreeMap<String, Note>,
-    revisions: Vec<Revision>,
-}
+impl State {
+    fn space_named(&self, name: &SpaceName) -> Option<Space> {
+        self.spaces
+            .iter()
+            .find(|(_, n)| *n == name)
+            .map(|(id, n)| Space {
+                id: *id,
+                name: n.clone(),
+            })
+    }
 
-impl Inner {
+    fn add_space(&mut self, name: &SpaceName) -> Result<Space, CoreError> {
+        if self.space_named(name).is_some() {
+            return Err(CoreError::SpaceExists(name.to_string()));
+        }
+        self.last_id += 1;
+        let id = SpaceId::new(self.last_id);
+        self.spaces.insert(id, name.clone());
+        Ok(Space {
+            id,
+            name: name.clone(),
+        })
+    }
+
+    /// The error for a write in a space that is gone (what the lock on the
+    /// space's row answers in Postgres).
+    fn require_space(&self, space: SpaceId) -> Result<(), CoreError> {
+        if self.spaces.contains_key(&space) {
+            Ok(())
+        } else {
+            Err(CoreError::SpaceNotFound(format!("id {space}")))
+        }
+    }
+
+    fn note(&self, space: SpaceId, path: &NotePath) -> Option<&Note> {
+        self.notes.get(&(space, path.as_str().to_string()))
+    }
+
+    /// The notes of one space, ordered by path.
+    fn notes_of(&self, space: SpaceId) -> impl Iterator<Item = &Note> + '_ {
+        self.notes
+            .range((space, String::new())..)
+            .take_while(move |((s, _), _)| *s == space)
+            .map(|(_, n)| n)
+    }
+
+    fn revisions_of<'a>(
+        &'a self,
+        space: SpaceId,
+        path: &'a NotePath,
+    ) -> impl Iterator<Item = &'a Revision> + 'a {
+        self.revisions
+            .iter()
+            .filter(move |(s, r)| *s == space && r.path == *path)
+            .map(|(_, r)| r)
+    }
+
     /// The version a newly created note at `path` starts at: one past the
     /// highest revision kept for it (1 when there is none), so a note
     /// re-created after `delete` never reuses a revision's version.
-    fn first_version(&self, path: &NotePath) -> i64 {
-        self.revisions
-            .iter()
-            .filter(|r| r.path == *path)
+    fn first_version(&self, space: SpaceId, path: &NotePath) -> i64 {
+        self.revisions_of(space, path)
             .map(|r| r.version)
             .max()
             .unwrap_or(0)
             + 1
+    }
+}
+
+/// The spaces of an in-memory store. Clones share the store.
+#[derive(Clone, Default)]
+pub struct MemorySpaces {
+    state: Arc<Mutex<State>>,
+}
+
+#[async_trait]
+impl Spaces for MemorySpaces {
+    async fn open(&self, name: &SpaceName) -> Result<OpenSpace, CoreError> {
+        let space = self
+            .state
+            .lock()
+            .await
+            .space_named(name)
+            .ok_or_else(|| CoreError::SpaceNotFound(name.to_string()))?;
+        let repo = Arc::new(MemoryNoteRepo {
+            state: Arc::clone(&self.state),
+            space: space.id,
+        });
+        Ok(OpenSpace { space, repo })
+    }
+
+    async fn list(&self) -> Result<Vec<Space>, CoreError> {
+        let g = self.state.lock().await;
+        let mut all: Vec<Space> = g
+            .spaces
+            .iter()
+            .map(|(id, name)| Space {
+                id: *id,
+                name: name.clone(),
+            })
+            .collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(all)
+    }
+
+    async fn create(&self, name: &SpaceName) -> Result<Space, CoreError> {
+        self.state.lock().await.add_space(name)
+    }
+
+    async fn rename(&self, from: &SpaceName, to: &SpaceName) -> Result<Space, CoreError> {
+        let mut g = self.state.lock().await;
+        let space = g
+            .space_named(from)
+            .ok_or_else(|| CoreError::SpaceNotFound(from.to_string()))?;
+        if from != to && g.space_named(to).is_some() {
+            return Err(CoreError::SpaceExists(to.to_string()));
+        }
+        g.spaces.insert(space.id, to.clone());
+        Ok(Space {
+            id: space.id,
+            name: to.clone(),
+        })
+    }
+
+    async fn delete(&self, name: &SpaceName) -> Result<(), CoreError> {
+        let mut g = self.state.lock().await;
+        let space = g
+            .space_named(name)
+            .ok_or_else(|| CoreError::SpaceNotFound(name.to_string()))?;
+        // `ON DELETE CASCADE`: the notes and revisions go with the space.
+        g.notes.retain(|(s, _), _| *s != space.id);
+        g.revisions.retain(|(s, _)| *s != space.id);
+        g.spaces.remove(&space.id);
+        Ok(())
+    }
+}
+
+/// The notes of one in-memory space. Made by [`MemorySpaces::open`]; the
+/// [`Default`] one is a store of its own with a single space.
+pub struct MemoryNoteRepo {
+    state: Arc<Mutex<State>>,
+    space: SpaceId,
+}
+
+impl Default for MemoryNoteRepo {
+    fn default() -> Self {
+        // The one space of a store nobody else can reach. The literal is a
+        // valid name (the test `default_repo_is_usable` runs this).
+        let name = SpaceName::parse("standalone").expect("literal is a valid space name");
+        let space = SpaceId::new(1);
+        let mut state = State {
+            last_id: space.get(),
+            ..State::default()
+        };
+        state.spaces.insert(space, name);
+        Self {
+            state: Arc::new(Mutex::new(state)),
+            space,
+        }
     }
 }
 
@@ -137,12 +303,13 @@ fn passes(note: &Note, f: &Filter) -> bool {
 }
 
 fn after_cursor<'a>(
-    notes: &'a BTreeMap<String, Note>,
+    state: &'a State,
+    space: SpaceId,
     prefix: &'a str,
     cursor: Option<&'a str>,
 ) -> impl Iterator<Item = &'a Note> + 'a {
-    notes
-        .values()
+    state
+        .notes_of(space)
         .filter(move |n| n.path.as_str().starts_with(prefix))
         .filter(move |n| cursor.is_none_or(|c| n.path.as_str() > c))
 }
@@ -150,7 +317,7 @@ fn after_cursor<'a>(
 #[async_trait]
 impl NoteRepo for MemoryNoteRepo {
     async fn get(&self, path: &NotePath) -> Result<Option<Note>, CoreError> {
-        Ok(self.inner.lock().await.notes.get(path.as_str()).cloned())
+        Ok(self.state.lock().await.note(self.space, path).cloned())
     }
 
     async fn get_view(&self, path: &NotePath, tail: &Tail) -> Result<Option<NoteView>, CoreError> {
@@ -164,8 +331,9 @@ impl NoteRepo for MemoryNoteRepo {
         expected: Option<i64>,
         by: &str,
     ) -> Result<PutResult, CoreError> {
-        let mut g = self.inner.lock().await;
-        let current = g.notes.get(path.as_str()).cloned();
+        let mut g = self.state.lock().await;
+        g.require_space(self.space)?;
+        let current = g.note(self.space, path).cloned();
         let next = match (expected, current) {
             (None, Some(cur)) => {
                 return Err(CoreError::VersionConflict {
@@ -191,13 +359,13 @@ impl NoteRepo for MemoryNoteRepo {
             (None, None) => Note {
                 path: path.clone(),
                 body: body.to_string(),
-                version: g.first_version(path),
+                version: g.first_version(self.space, path),
                 updated_at: Utc::now(),
                 updated_by: by.to_string(),
             },
             (Some(_), Some(cur)) => {
                 let version = cur.version + 1;
-                g.revisions.push(revision_of(cur));
+                g.revisions.push((self.space, revision_of(cur)));
                 Note {
                     path: path.clone(),
                     body: body.to_string(),
@@ -207,7 +375,8 @@ impl NoteRepo for MemoryNoteRepo {
                 }
             }
         };
-        g.notes.insert(path.as_str().to_string(), next.clone());
+        g.notes
+            .insert((self.space, path.as_str().to_string()), next.clone());
         Ok(PutResult {
             note: next,
             changed: true,
@@ -215,8 +384,9 @@ impl NoteRepo for MemoryNoteRepo {
     }
 
     async fn delete(&self, path: &NotePath, expected: i64, _by: &str) -> Result<Note, CoreError> {
-        let mut g = self.inner.lock().await;
-        let Some(cur) = g.notes.get(path.as_str()).cloned() else {
+        let mut g = self.state.lock().await;
+        g.require_space(self.space)?;
+        let Some(cur) = g.note(self.space, path).cloned() else {
             return Err(CoreError::NotFound(path.to_string()));
         };
         if cur.version != expected {
@@ -226,17 +396,18 @@ impl NoteRepo for MemoryNoteRepo {
                 current: cur.version,
             });
         }
-        g.revisions.push(revision_of(cur.clone()));
-        g.notes.remove(path.as_str());
+        g.revisions.push((self.space, revision_of(cur.clone())));
+        g.notes.remove(&(self.space, path.as_str().to_string()));
         Ok(cur)
     }
 
     async fn append(&self, path: &NotePath, text: &str, by: &str) -> Result<Note, CoreError> {
-        let mut g = self.inner.lock().await;
-        let start = g.first_version(path) - 1;
+        let mut g = self.state.lock().await;
+        g.require_space(self.space)?;
+        let start = g.first_version(self.space, path) - 1;
         let entry = g
             .notes
-            .entry(path.as_str().to_string())
+            .entry((self.space, path.as_str().to_string()))
             .or_insert_with(|| Note {
                 path: path.clone(),
                 body: String::new(),
@@ -260,8 +431,8 @@ impl NoteRepo for MemoryNoteRepo {
         filters: &[Filter],
         page: &Page,
     ) -> Result<PageOut<NoteMeta>, CoreError> {
-        let g = self.inner.lock().await;
-        let rows: Vec<NoteMeta> = after_cursor(&g.notes, prefix, page.cursor.as_deref())
+        let g = self.state.lock().await;
+        let rows: Vec<NoteMeta> = after_cursor(&g, self.space, prefix, page.cursor.as_deref())
             .filter(|n| filters.iter().all(|f| passes(n, f)))
             .take(page.limit as usize + 1)
             .map(|n| NoteMeta {
@@ -284,8 +455,8 @@ impl NoteRepo for MemoryNoteRepo {
         page: &Page,
     ) -> Result<PageOut<SearchHit>, CoreError> {
         let needle = lowercase_chars(text);
-        let g = self.inner.lock().await;
-        let rows: Vec<SearchHit> = after_cursor(&g.notes, prefix, page.cursor.as_deref())
+        let g = self.state.lock().await;
+        let rows: Vec<SearchHit> = after_cursor(&g, self.space, prefix, page.cursor.as_deref())
             .filter_map(|n| {
                 let at = find_lowercase(&n.body, &needle);
                 if at.is_none() && find_lowercase(n.path.as_str(), &needle).is_none() {
@@ -313,13 +484,8 @@ impl NoteRepo for MemoryNoteRepo {
     }
 
     async fn history(&self, path: &NotePath, limit: u32) -> Result<Vec<Revision>, CoreError> {
-        let g = self.inner.lock().await;
-        let mut rows: Vec<Revision> = g
-            .revisions
-            .iter()
-            .filter(|r| r.path == *path)
-            .cloned()
-            .collect();
+        let g = self.state.lock().await;
+        let mut rows: Vec<Revision> = g.revisions_of(self.space, path).cloned().collect();
         rows.sort_by_key(|r| std::cmp::Reverse(r.version));
         rows.truncate(limit as usize);
         Ok(rows)
@@ -330,11 +496,9 @@ impl NoteRepo for MemoryNoteRepo {
         path: &NotePath,
         limit: u32,
     ) -> Result<Vec<RevisionMeta>, CoreError> {
-        let g = self.inner.lock().await;
+        let g = self.state.lock().await;
         let mut rows: Vec<RevisionMeta> = g
-            .revisions
-            .iter()
-            .filter(|r| r.path == *path)
+            .revisions_of(self.space, path)
             .map(|r| RevisionMeta {
                 path: r.path.clone(),
                 version: r.version,
@@ -349,8 +513,8 @@ impl NoteRepo for MemoryNoteRepo {
     }
 
     async fn dump(&self, prefix: &str, page: &Page) -> Result<PageOut<DumpEntry>, CoreError> {
-        let g = self.inner.lock().await;
-        let rows: Vec<DumpEntry> = after_cursor(&g.notes, prefix, page.cursor.as_deref())
+        let g = self.state.lock().await;
+        let rows: Vec<DumpEntry> = after_cursor(&g, self.space, prefix, page.cursor.as_deref())
             .take(page.limit as usize + 1)
             .map(|n| DumpEntry {
                 path: n.path.clone(),
@@ -366,6 +530,39 @@ impl NoteRepo for MemoryNoteRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contract_tests;
+
+    #[async_trait]
+    impl contract_tests::RowCounts for MemorySpaces {
+        async fn counts(&self, space: SpaceId) -> (i64, i64) {
+            let g = self.state.lock().await;
+            let notes = g.notes.keys().filter(|(s, _)| *s == space).count();
+            let revisions = g.revisions.iter().filter(|(s, _)| *s == space).count();
+            (notes as i64, revisions as i64)
+        }
+    }
+
+    #[tokio::test]
+    async fn spaces_do_not_mix() {
+        let spaces = MemorySpaces::default();
+        contract_tests::spaces_do_not_mix(&spaces, &spaces, "mem").await;
+        // the contract deleted both of its spaces: nothing is left anywhere
+        let g = spaces.state.lock().await;
+        assert!(g.spaces.is_empty() && g.notes.is_empty() && g.revisions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn spaces_are_managed_by_name() {
+        contract_tests::space_management(&MemorySpaces::default(), "mem").await;
+    }
+
+    #[tokio::test]
+    async fn default_repo_is_usable() {
+        let repo = MemoryNoteRepo::default();
+        let p = NotePath::parse("n/a.md").unwrap();
+        assert_eq!(repo.put(&p, "x", None, "t").await.unwrap().note.version, 1);
+        assert_eq!(repo.get(&p).await.unwrap().unwrap().body, "x");
+    }
 
     #[test]
     fn like_semantics() {

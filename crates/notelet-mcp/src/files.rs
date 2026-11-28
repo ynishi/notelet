@@ -9,6 +9,19 @@
 //! This module is the part that touches the disk and parses the marker file;
 //! the tools are in [`crate::server`].
 //!
+//! # Files carry no space
+//!
+//! A file under the root does not record which space its body came from, and
+//! nothing here checks. Two client registrations that share a root can carry
+//! a body from one space into another: `to_file` in one, `from_file` in the
+//! other. This is known and left as it is on purpose: splitting the root by
+//! space would move every file already in use, and the guard would still be a
+//! convention. **Use one root per registration** (one `NOTELET_FILE_ROOT` for
+//! each space a client registers). It is one of the places where local state
+//! does not say which space it belongs to (see [`crate`], "Spaces"; the local
+//! cache and the browser view do know theirs, the file root and the
+//! `notelet:` reference do not).
+//!
 //! # The file root
 //!
 //! Files are named relative to a root, which is `NOTELET_FILE_ROOT` and

@@ -2,6 +2,7 @@
 //! [`crate::files`]).
 
 use super::*;
+use crate::auth::testing;
 use crate::files::scratch;
 use notelet_core::domain::sha256_hex;
 use notelet_core::MemoryNoteRepo;
@@ -11,14 +12,15 @@ const P: &str = "projects/x/doc.md";
 
 struct Fixture {
     s: NoteletMcp,
-    svc: Arc<NoteService>,
+    svc: NoteService,
     dir: std::path::PathBuf,
 }
 
 fn fixture(name: &str) -> Fixture {
     let dir = scratch(name);
-    let svc = Arc::new(NoteService::new(Arc::new(MemoryNoteRepo::default())));
-    let s = NoteletMcp::local(svc.clone(), "test".into(), FileRoot::new(dir.clone()));
+    let bound = testing::bound("alpha", "test");
+    let svc = bound.notes().clone();
+    let s = NoteletMcp::local(Binding::Fixed(bound), FileRoot::new(dir.clone()));
     Fixture { s, svc, dir }
 }
 
@@ -41,12 +43,15 @@ fn err(r: &CallToolResult) -> Value {
 }
 
 async fn get_to(s: &NoteletMcp, path: &str, to: &str) -> CallToolResult {
-    s.note_get(Parameters(GetParams {
-        path: path.into(),
-        tail_lines: None,
-        max_bytes: None,
-        to_file: Some(to.into()),
-    }))
+    s.note_get(
+        Parameters(GetParams {
+            path: path.into(),
+            tail_lines: None,
+            max_bytes: None,
+            to_file: Some(to.into()),
+        }),
+        Extensions::default(),
+    )
     .await
     .unwrap()
 }
@@ -183,12 +188,15 @@ async fn to_file_with_a_tail_is_refused() {
     ok(&put(&f.s, Some("a\nb\n"), None, None, None).await);
     for (l, m) in [(Some(1), None), (None, Some(2)), (Some(1), Some(2))] {
         let r =
-            f.s.note_get(Parameters(GetParams {
-                path: P.into(),
-                tail_lines: l,
-                max_bytes: m,
-                to_file: Some("t.md".into()),
-            }))
+            f.s.note_get(
+                Parameters(GetParams {
+                    path: P.into(),
+                    tail_lines: l,
+                    max_bytes: m,
+                    to_file: Some("t.md".into()),
+                }),
+                Extensions::default(),
+            )
             .await
             .unwrap();
         let e = err(&r);
@@ -544,27 +552,19 @@ async fn restore_on_a_malformed_file_errors_and_leaves_it_alone() {
 
 #[test]
 fn local_mode_needs_loopback_a_root_and_a_token() {
-    use crate::auth::{digest, Actor, TokenTable};
-    let cfg = |bind: &str, root: Option<&str>, token: bool| {
-        let mut tokens = TokenTable::default();
-        if token {
-            assert!(tokens.insert(digest("t"), Actor::new("alice")));
-        }
-        Config {
-            tokens,
-            bind: bind.parse().unwrap(),
-            actor: "a".into(),
-            file_root: root.map(Into::into),
-        }
+    let cfg = |bind: &str, root: Option<&str>| Config {
+        bind: bind.parse().unwrap(),
+        actor: "a".into(),
+        file_root: root.map(Into::into),
     };
-    assert!(local_root(&cfg("127.0.0.1:1", Some("/r"), true)).is_ok());
-    assert!(local_root(&cfg("[::1]:1", Some("/r"), true)).is_ok());
-    for (c, why) in [
-        (cfg("127.0.0.1:1", None, true), "NOTELET_FILE_ROOT"),
-        (cfg("127.0.0.1:1", Some("/r"), false), "token"),
-        (cfg("10.0.0.1:1", Some("/r"), true), "loopback"),
+    assert!(local_root(&cfg("127.0.0.1:1", Some("/r")), true).is_ok());
+    assert!(local_root(&cfg("[::1]:1", Some("/r")), true).is_ok());
+    for (c, token, why) in [
+        (cfg("127.0.0.1:1", None), true, "NOTELET_FILE_ROOT"),
+        (cfg("127.0.0.1:1", Some("/r")), false, "token"),
+        (cfg("10.0.0.1:1", Some("/r")), true, "loopback"),
     ] {
-        let reason = local_root(&c).unwrap_err();
+        let reason = local_root(&c, token).unwrap_err();
         assert!(reason.contains(why), "{reason}");
     }
 }
@@ -578,7 +578,7 @@ fn outside_local_mode_no_file_parameter_is_listed() {
     let public = NoteletMcp::router_for(false);
     let tools = public.list_all();
     assert!(tools.iter().all(|t| t.name != LOCAL_ONLY_TOOL));
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
     for t in &tools {
         let text = schema_text(t);
         for word in LOCAL_ONLY_PARAMS
@@ -593,7 +593,7 @@ fn outside_local_mode_no_file_parameter_is_listed() {
     assert_eq!(put.input_schema["properties"]["body"]["type"], "string");
 
     let local = NoteletMcp::router_for(true);
-    assert_eq!(local.list_all().len(), 9);
+    assert_eq!(local.list_all().len(), 10);
     for param in LOCAL_ONLY_PARAMS {
         assert!(
             local
@@ -621,8 +621,9 @@ fn property_names_of(t: &rmcp::model::Tool) -> Vec<String> {
 
 #[tokio::test]
 async fn outside_local_mode_the_file_parameters_are_refused_not_ignored() {
-    let svc = Arc::new(NoteService::new(Arc::new(MemoryNoteRepo::default())));
-    let s = NoteletMcp::new(svc.clone(), "test".into());
+    let bound = testing::bound("alpha", "test");
+    let svc = bound.notes().clone();
+    let s = NoteletMcp::new(Binding::Fixed(bound));
     let r = put(&s, Some("a"), Some("w.md"), None, None).await;
     assert_eq!(err(&r)["kind"], "Validation");
     let r = put(&s, Some("a"), None, None, Some("mark")).await;
@@ -644,33 +645,46 @@ async fn outside_local_mode_the_file_parameters_are_refused_not_ignored() {
 /// store of the local, file-capable server.
 #[tokio::test]
 async fn the_flow_runs_through_the_remote_backend() {
-    use crate::auth::{digest, Actor, TokenTable};
+    use crate::auth::{digest, Access, Actor, Bound, CurrentSpace, Resolver};
     use crate::remote::RemoteNoteRepo;
     use notelet_core::NoteRepo;
 
     const TOKEN: &str = "throwaway-remote-token";
     let mem = Arc::new(MemoryNoteRepo::default());
-    let mut tokens = TokenTable::default();
-    assert!(tokens.insert(digest(TOKEN), Actor::new("alice")));
+    let remote_side = testing::bound("alpha", "alice");
+    let remote_side = Bound::new(
+        remote_side.space().clone(),
+        Actor::new("alice"),
+        NoteService::new(mem.clone()),
+    );
+    let access = Access::Tokens(Arc::new(Resolver::from_bound([(
+        digest(TOKEN),
+        remote_side,
+    )])));
     let cfg = Config {
-        tokens,
         bind: "127.0.0.1:0".parse().unwrap(),
         actor: "fallback".into(),
         file_root: None,
     };
-    let router = build_router(Arc::new(NoteService::new(mem.clone())), &cfg);
+    let router = build_router(&access, &cfg);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    let repo = RemoteNoteRepo::connect(&format!("http://{addr}/mcp"), Some(TOKEN))
-        .await
-        .unwrap();
+    let repo = Arc::new(
+        RemoteNoteRepo::connect(&format!("http://{addr}/mcp"), Some(TOKEN))
+            .await
+            .unwrap(),
+    );
 
     let dir = scratch("remote-flow");
-    let svc = Arc::new(NoteService::new(Arc::new(repo)));
-    let s = NoteletMcp::local(svc, "test".into(), FileRoot::new(dir.clone()));
+    let bound = Bound::new(
+        CurrentSpace::Known(repo.space().clone()),
+        Actor::new("test"),
+        NoteService::new(repo),
+    );
+    let s = NoteletMcp::local(Binding::Fixed(bound), FileRoot::new(dir.clone()));
 
     ok(&put(&s, Some("one\n"), None, None, None).await);
     let got = ok(&get_to(&s, P, "w.md").await);

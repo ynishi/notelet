@@ -11,6 +11,37 @@
 //! `history` / `history_meta` -> `note_history` with `include_body`, `dump`
 //! -> `note_dump`).
 //!
+//! # The space
+//!
+//! A [`NoteRepo`] is the notes of one space, and the remote decides which by
+//! the token this process presents to it: there is nothing to send and
+//! nothing a local setting could promise (so a space in a local token entry,
+//! or `NOTELET_SPACE`, stops the start, see [`crate::config`]). What the
+//! process needs to *know* is which space that is, to answer its own
+//! `space_current`, to show its browser view's heading and to key its cache.
+//! So [`RemoteNoteRepo::connect`] asks the remote's `space_current` right
+//! after the handshake, which is also what refuses a remote that cannot answer
+//! it. It is a function of this adapter and not a method of [`NoteRepo`], which
+//! keeps its ten methods.
+//!
+//! **The answer is only true for the moment it was given.** The remote's table
+//! is edited by restarting it, and a restart does not end this client: the
+//! session expires and rmcp opens a new one by itself, with no new `connect`,
+//! while every call now reaches whatever space the token is listed for. So
+//! nothing here treats the answer at connect as lasting. Whoever shows the
+//! space asks again with [`RemoteNoteRepo::current_space`] (one round trip):
+//! [`crate::auth::CurrentSpace::Remote`] for `space_current` and the view
+//! without a cache, and the poll of the local cache through the probe of
+//! [`RemoteNoteRepo::into_connected`].
+//!
+//! A remote that has no such tool, i.e. a 0.8 server, makes the connection an
+//! error whose message says the remote must be upgraded first: this process
+//! cannot say which space it is in, and rather than guess (or show none) it
+//! does not start. Only the answer "there is no such tool" says that
+//! ([`is_unknown_tool`]); any other failure keeps its own cause. The other
+//! direction needs nothing: a 0.8 client works against a 0.9 server, which only
+//! adds a tool.
+//!
 //! # TLS
 //!
 //! `https://` remotes use rustls with the ring provider, installed as the
@@ -59,7 +90,10 @@
 //! `{ "kind", "message" }` (plus `current_version` / `expected_version` on a
 //! conflict). It is mapped back: `Conflict` -> [`CoreError::VersionConflict`]
 //! keeping `current_version` and `expected_version`; `NotFound` ->
-//! [`CoreError::NotFound`] (naming the path asked for); `Validation` ->
+//! [`CoreError::NotFound`] (naming the path asked for); `SpaceNotFound` ->
+//! [`CoreError::SpaceNotFound`] (the space of this process's token was
+//! deleted on the remote: a kind of its own, so that it is not taken for a
+//! missing note); `Validation` ->
 //! [`CoreError::InvalidPath`], [`CoreError::InvalidFilter`] or
 //! [`CoreError::InvalidTail`] or [`CoreError::InvalidLimit`], told apart by the prefix of the message,
 //! which is the `Display` of the original error. Everything else (`Internal`,
@@ -104,13 +138,14 @@
 //! atomic with respect to other writers beyond what is described above.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use notelet_core::domain::{DumpEntry, Filter, FilterValue, WriteOutcome};
 use notelet_core::{
     CoreError, Note, NoteMeta, NotePath, NoteRepo, NoteView, Page, PageOut, PutResult, Revision,
-    RevisionMeta, SearchHit, Tail,
+    RevisionMeta, SearchHit, Space, Tail,
 };
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResult, ClientConfig, ClientRequest,
@@ -122,6 +157,9 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::{RoleClient, ServiceExt};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
+
+use crate::local_cache::Connected;
+use crate::server::SpaceAnswer;
 
 /// What the remote reported for a failed tool call that has no
 /// [`CoreError`] of its own (`Internal`, or an answer that did not parse).
@@ -176,12 +214,17 @@ pub const REMOTE_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct RemoteNoteRepo {
     client: RunningService<RoleClient, ClientConfig>,
     timeout: Duration,
+    /// The space the remote reported for this process's token, asked once at
+    /// connect.
+    space: Space,
 }
 
 impl RemoteNoteRepo {
     /// Connect to the MCP endpoint `url` (`http(s)://host/mcp`), presenting
     /// `token` as the bearer credential when given. Performs the MCP
-    /// handshake, so an unreachable or unauthorised remote fails here.
+    /// handshake, so an unreachable or unauthorised remote fails here, and
+    /// asks the remote's `space_current`, so a remote that does not offer it
+    /// (a 0.8 server) fails here too, saying it must be upgraded.
     pub async fn connect(url: &str, token: Option<&str>) -> Result<Self, CoreError> {
         Self::connect_with_timeouts(
             url,
@@ -216,7 +259,47 @@ impl RemoteNoteRepo {
                 .await
                 .map_err(|_| failure("Timeout", "connecting to the remote timed out"))?
                 .map_err(storage)?;
-        Ok(Self { client, timeout })
+        let space = ask_space(&client, timeout).await?;
+        Ok(Self {
+            client,
+            timeout,
+            space,
+        })
+    }
+
+    /// The space the remote was in for this process's token **when this
+    /// connection was made**. It is a snapshot of one moment: the remote can
+    /// be restarted with the token listed for another space without this
+    /// repository noticing (rmcp re-opens the expired session by itself, and
+    /// this value is not asked again). What must stay true is asked with
+    /// [`RemoteNoteRepo::current_space`].
+    #[cfg(test)]
+    pub fn space(&self) -> &Space {
+        &self.space
+    }
+
+    /// Ask the remote now which space this process's token reaches: one
+    /// round trip. The answer is the truth of this moment, and it is how a
+    /// token moved to another space on the remote is noticed ([`crate::auth`]
+    /// uses it for `space_current` and the view, the local cache for each poll).
+    pub async fn current_space(&self) -> Result<Space, CoreError> {
+        ask_space(&self.client, self.timeout).await
+    }
+
+    /// This repository as the local cache connects to it: the space it was
+    /// connected in, the probe of a closed client, and a probe that asks the
+    /// space again (so that the cache notices a token moved to another space,
+    /// see [`crate::local_cache`]).
+    pub fn into_connected(self: Arc<Self>) -> Connected {
+        let space = self.space.clone();
+        let closed = self.clone();
+        let asking = self.clone();
+        Connected::new(self, space)
+            .closed_when(move || closed.is_closed())
+            .probing_space(move || {
+                let asking = asking.clone();
+                async move { asking.current_space().await }
+            })
     }
 
     /// Whether the client is finished, so that no further call can succeed:
@@ -240,35 +323,101 @@ impl RemoteNoteRepo {
         path: Option<&str>,
         expected: Option<i64>,
     ) -> Result<T, CoreError> {
-        let Value::Object(args) = args else {
-            return Err(failure("Internal", "tool arguments are not an object"));
-        };
-        let request = ClientRequest::CallToolRequest(CallToolRequest::new(
-            CallToolRequestParams::new(tool).with_arguments(args),
+        call_tool(&self.client, self.timeout, tool, args, path, expected).await
+    }
+}
+
+/// [`RemoteNoteRepo::call`], on a client that is not yet part of a repo (the
+/// connect needs it to ask for the space).
+async fn call_tool<T: DeserializeOwned>(
+    client: &RunningService<RoleClient, ClientConfig>,
+    timeout: Duration,
+    tool: &'static str,
+    args: Value,
+    path: Option<&str>,
+    expected: Option<i64>,
+) -> Result<T, CoreError> {
+    let Value::Object(args) = args else {
+        return Err(failure("Internal", "tool arguments are not an object"));
+    };
+    let request = ClientRequest::CallToolRequest(CallToolRequest::new(
+        CallToolRequestParams::new(tool).with_arguments(args),
+    ));
+    // Not `call_tool`: that also drives multi-round answers
+    // (`InputRequiredResult` / `CreateTaskResult`), which notelet's
+    // server never sends; any such answer is "unexpected response type".
+    let response = client
+        .send_request_with_option(request, PeerRequestOptions::with_timeout(timeout))
+        .await
+        .map_err(storage)?
+        .await_response()
+        .await
+        .map_err(storage)?;
+    let ServerResult::CallToolResult(result) = response else {
+        return Err(failure(
+            "Internal",
+            format!("{tool}: unexpected response type"),
         ));
-        // Not `call_tool`: that also drives multi-round answers
-        // (`InputRequiredResult` / `CreateTaskResult`), which notelet's
-        // server never sends; any such answer is "unexpected response type".
-        let response = self
-            .client
-            .send_request_with_option(request, PeerRequestOptions::with_timeout(self.timeout))
-            .await
-            .map_err(storage)?
-            .await_response()
-            .await
-            .map_err(storage)?;
-        let ServerResult::CallToolResult(result) = response else {
-            return Err(failure(
-                "Internal",
-                format!("{tool}: unexpected response type"),
-            ));
+    };
+    if result.is_error == Some(true) {
+        return Err(decode_error(&result, path, expected));
+    }
+    let value = decode_value(&result)?;
+    serde_json::from_value(value)
+        .map_err(|e| failure("Internal", format!("{tool}: unreadable answer: {e}")))
+}
+
+/// Ask the remote which space this connection is in (`space_current`). The
+/// answer "there is no such tool" (a 0.8 server) is reported as "upgrade the
+/// remote first"; any other failure, a transport failure, a refused token or
+/// another protocol error (a 0.9 remote that answers an internal error, say),
+/// stays what it is, with its cause.
+async fn ask_space(
+    client: &RunningService<RoleClient, ClientConfig>,
+    timeout: Duration,
+) -> Result<Space, CoreError> {
+    let answer: SpaceAnswer =
+        match call_tool(client, timeout, "space_current", json!({}), None, None).await {
+            Ok(answer) => answer,
+            Err(CoreError::Storage(cause)) if is_unknown_tool(cause.as_ref()) => {
+                return Err(CoreError::Storage(Box::new(RemoteFailure {
+                    kind: "Upgrade".into(),
+                    message: format!(
+                        "the remote notelet does not answer space_current, so it is older than \
+                         0.9 (or not a notelet): upgrade the remote first, then this process; \
+                         the remote said: {cause}"
+                    ),
+                })))
+            }
+            Err(e) => return Err(e),
         };
-        if result.is_error == Some(true) {
-            return Err(decode_error(&result, path, expected));
+    answer
+        .into_space()
+        .map_err(|e| failure("Internal", format!("space_current: unusable answer: {e}")))
+}
+
+/// Whether the cause of a failed call is the remote's answer "there is no
+/// such tool". JSON-RPC has no code of its own for that, so two answers count:
+///
+/// - `-32601` (method not found), which is what a server with no tools at all
+///   answers to `tools/call`; the code is distinct, nothing else uses it here;
+/// - `-32602` (invalid params) **with the message `tool not found`**, which is
+///   what rmcp's tool router, and so a 0.8 notelet, answers for a name it does
+///   not have. `-32602` alone is not enough (a 0.9 remote answers it for bad
+///   arguments too), so the message is matched: it is rmcp's own literal
+///   (`handler/server/router/tool.rs`, the same in every 3.x release this
+///   crate can be built with), and a test pins it against a real tool router.
+///
+/// A transport error, a closed connection, a timeout or any other MCP error
+/// is not "unknown tool".
+fn is_unknown_tool(cause: &(dyn std::error::Error + 'static)) -> bool {
+    use rmcp::model::ErrorCode;
+    match cause.downcast_ref::<rmcp::ServiceError>() {
+        Some(rmcp::ServiceError::McpError(e)) => {
+            e.code == ErrorCode::METHOD_NOT_FOUND
+                || (e.code == ErrorCode::INVALID_PARAMS && e.message == "tool not found")
         }
-        let value = decode_value(&result)?;
-        serde_json::from_value(value)
-            .map_err(|e| failure("Internal", format!("{tool}: unreadable answer: {e}")))
+        _ => false,
     }
 }
 
@@ -312,6 +461,12 @@ fn decode_error(r: &CallToolResult, path: Option<&str>, expected: Option<i64>) -
             },
             str::to_string,
         )),
+        "SpaceNotFound" => CoreError::SpaceNotFound(
+            message
+                .strip_prefix("space not found: ")
+                .unwrap_or(&message)
+                .to_string(),
+        ),
         "Conflict" => match body["current_version"].as_i64() {
             Some(current) => CoreError::VersionConflict {
                 path: path.unwrap_or_default().to_string(),
@@ -543,42 +698,308 @@ impl NoteRepo for RemoteNoteRepo {
     }
 }
 
+/// A notelet that can be "restarted" under its clients, for the tests of what
+/// a client does when the remote it talks to comes back different.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::{Arc, RwLock};
+
+    use tower::ServiceExt;
+
+    /// A server on one address whose router can be replaced. Replacing it is
+    /// what a restart of the real thing looks like to a client: the same URL,
+    /// and no memory of the sessions of the old one (so the client's next
+    /// call is answered "session not found" and rmcp opens a new session by
+    /// itself, with no new `connect`).
+    pub struct Restartable {
+        pub url: String,
+        inner: Arc<RwLock<axum::Router>>,
+    }
+
+    impl Restartable {
+        /// Serve `router` on an ephemeral loopback port.
+        pub async fn start(router: axum::Router) -> Self {
+            let inner = Arc::new(RwLock::new(router));
+            let current = inner.clone();
+            let front = axum::Router::new().fallback(move |req: axum::extract::Request| {
+                let current = current.clone();
+                async move {
+                    // clone the router out so the lock is not held across the call
+                    let router = current.read().expect("not poisoned").clone();
+                    router.oneshot(req).await.unwrap_or_else(|e| match e {})
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, front).await;
+            });
+            Self {
+                url: format!("http://{addr}/mcp"),
+                inner,
+            }
+        }
+
+        /// Replace what answers at the address with `router`.
+        pub fn restart(&self, router: axum::Router) {
+            *self.inner.write().expect("not poisoned") = router;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use notelet_core::{MemoryNoteRepo, NoteService};
+    use notelet_core::{
+        MemoryNoteRepo, MemorySpaces, NoteService, SpaceId, SpaceName, SpaceService,
+    };
 
     use super::*;
-    use crate::auth::{digest, Actor, TokenTable};
+    use crate::auth::{digest, Access, Actor, Bound, CurrentSpace, Grant, Resolver, TokenTable};
     use crate::config::Config;
 
     const TOKEN: &str = "throwaway-remote-token";
+
+    fn config() -> Config {
+        Config {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            actor: "fallback".into(),
+            file_root: None,
+        }
+    }
+
+    /// The `serve` router of `access` on an ephemeral port: its URL.
+    async fn serve(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{addr}/mcp")
+    }
+
+    /// One space `alpha` (id 1) over `mem`, behind one token that writes as `alice`.
+    fn alpha_access(mem: Arc<MemoryNoteRepo>) -> Access {
+        let bound = Bound::new(
+            CurrentSpace::Known(Space {
+                id: SpaceId::new(1),
+                name: SpaceName::parse("alpha").unwrap(),
+            }),
+            Actor::new("alice"),
+            NoteService::new(mem),
+        );
+        Access::Tokens(Arc::new(Resolver::from_bound([(digest(TOKEN), bound)])))
+    }
 
     /// A loopback `serve` router on an ephemeral port over a memory store,
     /// with one token that writes as `alice`. Returns the store (to look at
     /// what the server recorded) and a repo pointed at it.
     async fn fixture() -> (Arc<MemoryNoteRepo>, RemoteNoteRepo) {
         let mem = Arc::new(MemoryNoteRepo::default());
-        let svc = Arc::new(NoteService::new(mem.clone()));
-        let mut tokens = TokenTable::default();
-        assert!(tokens.insert(digest(TOKEN), Actor::new("alice")));
-        let cfg = Config {
-            tokens,
-            bind: "127.0.0.1:0".parse().unwrap(),
-            actor: "fallback".into(),
-            file_root: None,
-        };
-        let router = crate::server::build_router(svc, &cfg);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
-        let repo = RemoteNoteRepo::connect(&format!("http://{addr}/mcp"), Some(TOKEN))
-            .await
-            .unwrap();
+        let url = serve(crate::server::build_router(
+            &alpha_access(mem.clone()),
+            &config(),
+        ))
+        .await;
+        let repo = RemoteNoteRepo::connect(&url, Some(TOKEN)).await.unwrap();
         (mem, repo)
+    }
+
+    #[tokio::test]
+    async fn connect_learns_the_space_of_the_token_from_the_remote() {
+        // two spaces on one remote: each token's connection is in its own
+        let spaces = SpaceService::new(Arc::new(MemorySpaces::default()));
+        let mut table = TokenTable::default();
+        for (token, space) in [("tok-a", "alpha"), ("tok-b", "beta")] {
+            let name = SpaceName::parse(space).unwrap();
+            spaces.create(&name).await.unwrap();
+            table.insert(digest(token), Grant::for_test(name, Actor::new("t")));
+        }
+        let resolver = Resolver::open(table, &spaces).await.unwrap();
+        let url = serve(crate::server::build_router(
+            &Access::Tokens(Arc::new(resolver)),
+            &config(),
+        ))
+        .await;
+        let a = RemoteNoteRepo::connect(&url, Some("tok-a")).await.unwrap();
+        let b = RemoteNoteRepo::connect(&url, Some("tok-b")).await.unwrap();
+        assert_eq!(a.space().name.as_str(), "alpha");
+        assert_eq!(b.space().name.as_str(), "beta");
+        assert_ne!(a.space().id, b.space().id);
+        // and the answer is the id the remote's own store uses
+        let in_remote = spaces
+            .open(&SpaceName::parse("beta").unwrap())
+            .await
+            .unwrap()
+            .space;
+        assert_eq!(b.space(), &in_remote);
+    }
+
+    /// The error of connecting to a server made of `handler`.
+    async fn connect_error<S: rmcp::ServerHandler + Clone + 'static>(handler: S) -> CoreError {
+        use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+        use rmcp::transport::streamable_http_server::{
+            StreamableHttpServerConfig, StreamableHttpService,
+        };
+        let mut http_config = StreamableHttpServerConfig::default();
+        http_config.json_response = true;
+        let service = StreamableHttpService::new(
+            move || Ok(handler.clone()),
+            Arc::new(LocalSessionManager::default()),
+            http_config,
+        );
+        let url = serve(axum::Router::new().nest_service("/mcp", service)).await;
+        RemoteNoteRepo::connect(&url, None)
+            .await
+            .err()
+            .expect("this remote must be refused")
+    }
+
+    /// A server with no tools at all: `tools/call` is answered "method not
+    /// found" (-32601).
+    #[derive(Clone)]
+    struct NoTools;
+    impl rmcp::ServerHandler for NoTools {}
+
+    /// A server with a tool router that has other tools but not
+    /// `space_current`, which is what a 0.8 notelet is: the router answers
+    /// "tool not found" with the code of invalid params (-32602).
+    #[derive(Clone)]
+    struct OtherTools;
+
+    #[rmcp::tool_router]
+    impl OtherTools {
+        #[rmcp::tool(description = "a tool that is not space_current")]
+        async fn ping(&self) -> Result<CallToolResult, rmcp::ErrorData> {
+            Ok(CallToolResult::success(vec![]))
+        }
+    }
+
+    #[rmcp::tool_handler(router = Self::tool_router())]
+    impl rmcp::ServerHandler for OtherTools {}
+
+    /// A 0.9-like server whose `tools/call` fails with an error that is
+    /// neither of the above.
+    #[derive(Clone)]
+    struct Broken;
+    impl rmcp::ServerHandler for Broken {
+        async fn call_tool(
+            &self,
+            _request: rmcp::model::CallToolRequestParams,
+            _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+            Err(rmcp::ErrorData::internal_error("boom", None))
+        }
+    }
+
+    /// A remote that does not know `space_current` (a 0.8 server) cannot be a
+    /// store: the connect fails and says to upgrade the remote first. The two
+    /// ways such a server says "no such tool" are both recognised.
+    #[tokio::test]
+    async fn a_remote_without_space_current_is_refused_with_an_upgrade_message() {
+        let no_tools = connect_error(NoTools).await;
+        let other_tools = connect_error(OtherTools).await;
+        for err in [no_tools, other_tools] {
+            let text = err.chain().to_string();
+            assert!(matches!(err, CoreError::Storage(_)), "{err:?}");
+            assert!(
+                text.contains("upgrade the remote") && text.contains("space_current"),
+                "{text}"
+            );
+        }
+    }
+
+    /// Any other answer to `space_current` is not "older than 0.9": it stays a
+    /// storage error with its cause, and does not tell the operator to upgrade.
+    #[tokio::test]
+    async fn another_protocol_error_is_not_taken_for_an_old_remote() {
+        let err = connect_error(Broken).await;
+        let text = err.chain().to_string();
+        assert!(matches!(err, CoreError::Storage(_)), "{err:?}");
+        assert!(text.contains("boom"), "the cause is kept: {text}");
+        assert!(!text.contains("upgrade"), "{text}");
+    }
+
+    #[test]
+    fn unknown_tool_is_recognised_by_code_and_message() {
+        use rmcp::model::ErrorCode;
+        use rmcp::ServiceError;
+        let answer = |code: ErrorCode, message: &'static str| {
+            ServiceError::McpError(rmcp::ErrorData::new(code, message, None))
+        };
+        assert!(is_unknown_tool(&answer(
+            ErrorCode::METHOD_NOT_FOUND,
+            "tools/call"
+        )));
+        assert!(is_unknown_tool(&answer(
+            ErrorCode::INVALID_PARAMS,
+            "tool not found"
+        )));
+        // invalid params for another reason, an internal error, a timeout
+        assert!(!is_unknown_tool(&answer(
+            ErrorCode::INVALID_PARAMS,
+            "bad arguments"
+        )));
+        assert!(!is_unknown_tool(&answer(
+            ErrorCode::INTERNAL_ERROR,
+            "tool not found"
+        )));
+        assert!(!is_unknown_tool(&ServiceError::Cancelled { reason: None }));
+        assert!(!is_unknown_tool(&std::io::Error::other("tool not found")));
+    }
+
+    /// Without a cache the remote is asked for its space on every call that
+    /// shows it, so it stays true when the remote is restarted with the token
+    /// listed for another space (rmcp re-opens the session, no new `connect`).
+    #[tokio::test]
+    async fn the_space_of_a_plain_remote_follows_a_restart_with_the_token_elsewhere() {
+        let spaces = SpaceService::new(Arc::new(MemorySpaces::default()));
+        let mut ids = Vec::new();
+        for name in ["alpha", "beta"] {
+            let name = SpaceName::parse(name).unwrap();
+            ids.push(spaces.create(&name).await.unwrap());
+        }
+        let router_in = |space: &Space| {
+            let mut table = TokenTable::default();
+            table.insert(
+                digest(TOKEN),
+                Grant::for_test(space.name.clone(), Actor::new("t")),
+            );
+            let spaces = spaces.clone();
+            async move {
+                let resolver = Resolver::open(table, &spaces).await.unwrap();
+                crate::server::build_router(&Access::Tokens(Arc::new(resolver)), &config())
+            }
+        };
+        let server = crate::remote::testing::Restartable::start(router_in(&ids[0]).await).await;
+        let repo = Arc::new(
+            RemoteNoteRepo::connect(&server.url, Some(TOKEN))
+                .await
+                .unwrap(),
+        );
+        let current = CurrentSpace::Remote(repo.clone());
+        assert_eq!(current.get().await.unwrap(), ids[0]);
+
+        server.restart(router_in(&ids[1]).await);
+        assert_eq!(
+            current.get().await.unwrap(),
+            ids[1],
+            "asked again, not remembered"
+        );
+        // what was told at connect is the old moment's answer, and is only that
+        assert_eq!(repo.space(), &ids[0]);
+    }
+
+    #[test]
+    fn a_deleted_space_on_the_remote_is_space_not_found_here() {
+        let r = failed(
+            &json!({"kind": "SpaceNotFound", "message": "space not found: id 3"}).to_string(),
+        );
+        assert!(matches!(
+            decode_error(&r, Some("a/b"), None),
+            CoreError::SpaceNotFound(m) if m == "id 3"
+        ));
     }
 
     fn p(s: &str) -> NotePath {
@@ -796,22 +1217,8 @@ mod tests {
     #[tokio::test]
     async fn a_wrong_token_fails_at_connect_and_is_a_storage_error() {
         let mem = Arc::new(MemoryNoteRepo::default());
-        let svc = Arc::new(NoteService::new(mem));
-        let mut tokens = TokenTable::default();
-        tokens.insert(digest(TOKEN), Actor::new("alice"));
-        let cfg = Config {
-            tokens,
-            bind: "127.0.0.1:0".parse().unwrap(),
-            actor: "fallback".into(),
-            file_root: None,
-        };
-        let router = crate::server::build_router(svc, &cfg);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
-        let err = RemoteNoteRepo::connect(&format!("http://{addr}/mcp"), Some("wrong"))
+        let url = serve(crate::server::build_router(&alpha_access(mem), &config())).await;
+        let err = RemoteNoteRepo::connect(&url, Some("wrong"))
             .await
             .err()
             .expect("must fail");
@@ -873,35 +1280,33 @@ mod tests {
     async fn a_call_the_remote_never_answers_times_out() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let stall = Arc::new(AtomicBool::new(false));
-        let mem = Arc::new(MemoryNoteRepo::default());
-        let svc = Arc::new(NoteService::new(mem));
-        let cfg = Config {
-            tokens: TokenTable::default(),
-            bind: "127.0.0.1:0".parse().unwrap(),
-            actor: "fallback".into(),
-            file_root: None,
-        };
+        let bound = Bound::new(
+            CurrentSpace::Known(Space {
+                id: SpaceId::new(1),
+                name: SpaceName::parse("alpha").unwrap(),
+            }),
+            Actor::new("fallback"),
+            NoteService::new(Arc::new(MemoryNoteRepo::default())),
+        );
         let st = stall.clone();
-        let router = crate::server::build_router(svc, &cfg).layer(axum::middleware::from_fn(
-            move |req: axum::extract::Request, next: axum::middleware::Next| {
-                let st = st.clone();
-                async move {
-                    if st.load(Ordering::SeqCst) {
-                        return std::future::pending::<axum::response::Response>().await;
+        let router = crate::server::build_router(&Access::Open(bound), &config()).layer(
+            axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let st = st.clone();
+                    async move {
+                        if st.load(Ordering::SeqCst) {
+                            return std::future::pending::<axum::response::Response>().await;
+                        }
+                        next.run(req).await
                     }
-                    next.run(req).await
-                }
-            },
-        ));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
+                },
+            ),
+        );
+        let url = serve(router).await;
         // setup gets a roomy connect timeout; only the calls use the short one
         let repo = Arc::new(
             RemoteNoteRepo::connect_with_timeouts(
-                &format!("http://{addr}/mcp"),
+                &url,
                 None,
                 Duration::from_secs(5),
                 Duration::from_millis(300),

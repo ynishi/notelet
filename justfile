@@ -14,7 +14,7 @@ check:
 # unit tests (no database; NOTELET_TEST_DATABASE_URL is ignored, see test-pg)
 test:
     env -u NOTELET_TEST_DATABASE_URL cargo test -p notelet-core
-    cargo test -p notelet-mcp
+    env -u NOTELET_TEST_DATABASE_URL cargo test -p notelet-mcp
     cargo test -p notelet
 
 # regenerate the tool list in README.md and docs/guides/tools.md
@@ -59,7 +59,8 @@ test-pg:
         exit 1
     fi
     export NOTELET_TEST_DATABASE_URL
-    cargo test -p notelet-core --test pg -- --nocapture
+    cargo test -p notelet-core --lib --test pg -- --nocapture
+    cargo test -p notelet-mcp -- --nocapture space_cli_pg startup_pg
 
 # throwaway Docker Postgres: pg-up, test-pg, pg-down (pg-down runs even when the test fails)
 test-pg-local:
