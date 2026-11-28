@@ -19,6 +19,9 @@ install-path = "CARGO_HOME"
 install-updater = false
 # A GitHub repo to push Homebrew formulas to
 tap = "ynishi/homebrew-tap"
+# TEST ONLY, never merged: build the artifacts on a pull request (nothing is published
+# from a pull request) to see the release build run before a real tag.
+pr-run-mode = "upload"
 
 [dist.github-custom-runners]
 # The default runner of dist 0.32.0 for this target, macos-14, was retired by
