@@ -19,3 +19,9 @@ install-path = "CARGO_HOME"
 install-updater = false
 # A GitHub repo to push Homebrew formulas to
 tap = "ynishi/homebrew-tap"
+
+[dist.github-custom-runners]
+# The default runner of dist 0.32.0 for this target, macos-14, was retired by
+# GitHub on 2026-11-02. Remove this override once cargo-dist-version is raised
+# to 0.34.0 or later, whose default is a supported image.
+aarch64-apple-darwin = "macos-15"
