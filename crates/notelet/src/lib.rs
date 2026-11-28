@@ -9,11 +9,12 @@
 //! | crate | what |
 //! |---|---|
 //! | `notelet` (this) | re-export of `notelet-core`; depend on this from library code |
-//! | `notelet-core` | domain, port, service, Postgres and in-memory adapters |
+//! | `notelet-core` | domain, ports (the notes of one space, and the spaces), services, Postgres and in-memory adapters |
 //! | `notelet-mcp` | the server binary: `cargo install notelet-mcp` |
 //!
-//! There is nothing else here on purpose: the model lives in
-//! [`notelet_core`]'s crate documentation, which is the design document.
+//! There is nothing else here on purpose: the model (notes live in named
+//! spaces) lives in [`notelet_core`]'s crate documentation, which is the
+//! design document.
 
 pub use notelet_core::*;
 

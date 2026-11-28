@@ -1,6 +1,15 @@
-//! Operator bulk transfer: `import <dir>` and `export <dir>`. These are not
-//! MCP tools; they run in the binary against [`NoteService`] directly, so
-//! moving a file tree in or out never goes through an agent's context.
+//! Operator bulk transfer: `import <dir> --space <name>` and `export <dir>
+//! --space <name>`. These are not MCP tools; they run in the binary against
+//! the [`NoteService`] of one space, so moving a file tree in or out never goes
+//! through an agent's context. The space is always named (`--space`, no
+//! default, and it must exist: nothing here creates one), and everything
+//! below is inside it: a path means the note of that path in that space.
+//!
+//! Moving notes **between** spaces is `export --space a` followed by
+//! `import --space b`, by hand. Nothing does it for you, and the revisions
+//! stay in the space the notes left: after `note_delete` of the originals,
+//! their bodies are still in `note_history` of space `a`, and only deleting
+//! that space (`space delete`) removes them.
 //!
 //! * **import** walks `dir` recursively. Every regular file becomes the note
 //!   `<prefix>/<path relative to dir>` (`/`-separated; no prefix means the

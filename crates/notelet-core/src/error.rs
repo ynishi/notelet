@@ -1,6 +1,9 @@
 //! The one error type of the core. Transports map its variants onto their
 //! own vocabulary (the MCP binary turns `VersionConflict` into a 409-shaped
 //! tool error, `NotFound` into 404, the rest into validation or internal).
+//! The three space errors are mapped the same way by kind: `SpaceNotFound`
+//! stays apart from `NotFound` (see its doc), `SpaceExists` is a conflict,
+//! `InvalidSpaceName` is validation.
 //!
 //! A variant with a cause (`Storage`) keeps it as `source()`. `Display`
 //! describes one layer only and never repeats the cause; [`CoreError::chain`]
@@ -32,6 +35,24 @@ pub enum CoreError {
         expected: Option<i64>,
         current: i64,
     },
+
+    /// No space with this name (an `open`, `rename` or `delete` of a name
+    /// nobody created), or, for a write that reached a space deleted after
+    /// its repository was bound, the id of that space. It is a kind of its
+    /// own, never [`CoreError::NotFound`]: an agent that read "not found"
+    /// for a note would create it again, and every write in a space that is
+    /// gone (a replace or a delete included) fails the same way.
+    #[error("space not found: {0}")]
+    SpaceNotFound(String),
+
+    /// `create` or `rename` named a space that already exists.
+    #[error("space exists: {0}")]
+    SpaceExists(String),
+
+    /// A string is not a space name (`[a-z0-9][a-z0-9-]{0,31}`); see
+    /// [`crate::domain::SpaceName`].
+    #[error("invalid space name: {0}")]
+    InvalidSpaceName(String),
 
     /// A filter named an unknown field or operator, or its value does not
     /// parse for the field (e.g. a non-RFC 3339 `updated_at`).

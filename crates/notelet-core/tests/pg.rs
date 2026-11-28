@@ -1,11 +1,15 @@
 //! Integration test against a real Postgres. Skipped (passes trivially)
 //! unless `NOTELET_TEST_DATABASE_URL` is set. Local runs (`just test-pg`)
 //! default it to the throwaway container from `just pg-up`; CI points it at
-//! its service container. The test uses its own path prefix and cleans up.
+//! its service container. The test works in a space of its own (named after
+//! the process) and removes it at the end, which takes its notes and
+//! revisions with it. The tests that need the crate-private constructor of
+//! the repository (isolation between spaces, the migration, a write into a
+//! deleted space) are in `src/pg.rs`.
 
 use std::sync::Arc;
 
-use notelet_core::{CoreError, History, NoteService, PgNoteRepo};
+use notelet_core::{CoreError, History, NoteService, PgSpaces, SpaceName, Spaces};
 
 #[tokio::test]
 async fn round_trip_against_postgres() {
@@ -13,9 +17,17 @@ async fn round_trip_against_postgres() {
         eprintln!("NOTELET_TEST_DATABASE_URL not set; skipping Postgres integration test");
         return;
     };
-    let repo = PgNoteRepo::connect(&url).await.expect("connect");
-    repo.migrate().await.expect("migrate");
-    let svc = NoteService::new(Arc::new(repo.clone()));
+    let spaces = PgSpaces::connect(&url).await.expect("connect");
+    spaces.migrate().await.expect("migrate");
+    let space_name = SpaceName::parse(&format!("rt{}", std::process::id())).unwrap();
+    match spaces.delete(&space_name).await {
+        Ok(()) | Err(CoreError::SpaceNotFound(_)) => {}
+        Err(e) => panic!("cleanup of a leftover space: {e}"),
+    }
+    spaces.create(&space_name).await.expect("create space");
+    let opened = spaces.open(&space_name).await.expect("open space");
+    let space_id = opened.space.id.get();
+    let svc = NoteService::new(opened.repo);
 
     let prefix = format!("_test/{}/", std::process::id());
     let p = |s: &str| format!("{prefix}{s}");
@@ -150,12 +162,15 @@ async fn round_trip_against_postgres() {
     // the row (invisible to the put's pre-check), the put blocks on the
     // unique index, and the commit makes it the loser
     let forced = p("forced.md");
-    let mut tx = repo.pool().begin().await.unwrap();
-    sqlx::query("INSERT INTO notes (path, body, version, updated_by) VALUES ($1, 'first', 1, 't')")
-        .bind(&forced)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+    let mut tx = spaces.pool().begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO notes (space_id, path, body, version, updated_by) VALUES ($1, $2, 'first', 1, 't')",
+    )
+    .bind(space_id)
+    .bind(&forced)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
     let loser = {
         let svc = svc.clone();
         let forced = forced.clone();
@@ -170,7 +185,7 @@ async fn round_trip_against_postgres() {
              WHERE wait_event_type = 'Lock' AND query LIKE 'INSERT INTO notes%' \
              AND pid <> pg_backend_pid()",
         )
-        .fetch_one(repo.pool())
+        .fetch_one(spaces.pool())
         .await
         .unwrap();
         if waiting > 0 {
@@ -217,15 +232,17 @@ async fn round_trip_against_postgres() {
     let w3 = svc.append(&p("clock.md"), "c", "t").await.unwrap();
     assert!(w1.updated_at <= w2.updated_at && w2.updated_at <= w3.updated_at);
 
-    // cleanup
-    sqlx::query("DELETE FROM revisions WHERE path LIKE $1")
-        .bind(format!("{prefix}%"))
-        .execute(repo.pool())
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM notes WHERE path LIKE $1")
-        .bind(format!("{prefix}%"))
-        .execute(repo.pool())
-        .await
-        .unwrap();
+    // cleanup: the space takes its notes and revisions with it
+    spaces.delete(&space_name).await.unwrap();
+    for table_sql in [
+        "SELECT count(*) FROM notes WHERE space_id = $1",
+        "SELECT count(*) FROM revisions WHERE space_id = $1",
+    ] {
+        let left: i64 = sqlx::query_scalar(table_sql)
+            .bind(space_id)
+            .fetch_one(spaces.pool())
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+    }
 }

@@ -17,11 +17,13 @@
 //! ## The model
 //!
 //! ```text
-//! Note        path -> body (Markdown), version, updated_at, updated_by
+//! Space       a named, closed set of notes: a surrogate id that never changes, and a name
+//!             ([a-z0-9][a-z0-9-]{0,31}) that is unique and can be changed
+//! Note        (space, path) -> body (Markdown), version, updated_at, updated_by
 //! Tail        a read may return only the end of a body: tail_lines (>= 1) selects the last
 //!             lines, max_bytes (>= 1) caps the bytes; the view carries the whole body's
 //!             size and truncated, and a truncated body must never be written back with `put`
-//! Revision    the body a `put` replaced or a `delete` removed, keyed by (path, version)
+//! Revision    the body a `put` replaced or a `delete` removed, keyed by (space, path, version)
 //! Filter      field (path | updated_at | updated_by) × op (eq ne like ilike gt lt gte lte) × value
 //! Page        limit (1..=1000; dump 1..=100; history 1..=50; out of range is refused, not clamped)
 //!             + exclusive keyset cursor (the last path of the previous page)
@@ -39,6 +41,49 @@
 //! Paths are slash-separated segments of `[A-Za-z0-9._-]`; the tree is only
 //! a naming convention (`projects/<repo>/journal.md`, `tasks/<task>/...`,
 //! `lists/<name>.md`), there is no directory object.
+//!
+//! ## Spaces
+//!
+//! A space is a named, closed set of notes: the way to keep sets of notes
+//! that must not mix, and to manage them by name (list, create, rename,
+//! delete). The rules, each with one owner:
+//!
+//! 1. A note and its revisions belong to exactly one space.
+//! 2. Every note operation runs inside one space; none spans two. The ten
+//!    methods of [`port::NoteRepo`] take no space argument: a repository is
+//!    the notes of one space, bound when it is made.
+//! 3. Nothing can be written to a space that does not exist. A space is made
+//!    only by [`port::Spaces::create`]; [`port::Spaces::open`] of an unknown
+//!    name is [`CoreError::SpaceNotFound`] and creates nothing, so a mistyped
+//!    name does not make a space. A write that reaches a space deleted after
+//!    its repository was bound is also `SpaceNotFound`.
+//! 4. Deleting a space deletes its notes and revisions.
+//! 5. A name is checked in one place, [`domain::SpaceName::parse`]; nothing
+//!    that holds a `SpaceName` checks it again.
+//! 6. Which space a call reaches is not decided here. The core answers for the
+//!    space whose repository it is given; choosing one per call, from a
+//!    credential or the start-up configuration, belongs to the entry point
+//!    (`notelet-mcp`), never to a tool argument, and a call whose space
+//!    cannot be decided is refused there. The core has no default space.
+//!
+//! The same path in two spaces is two independent notes with their own
+//! versions and history. [`service::SpaceService`] is how a transport gets a
+//! [`service::NoteService`] for one space (with the space's id and name) and
+//! manages spaces; [`port::Spaces`] is the port behind it.
+//!
+//! What is *not* promised: the separation is **not physical**. All spaces
+//! share the same two tables, and in the SQL text the `space_id` condition on
+//! each statement is discipline, not structure; what keeps spaces apart is
+//! the id the bound repository holds, and the guard is the contract test run
+//! against both adapters (`cargo test -p notelet-core`, and
+//! `just test-pg-local` for Postgres). A space that must be physically apart
+//! is a second store, or later another implementation of [`port::Spaces`] (a
+//! database per space), which is why the mechanism sits behind that port.
+//! References between notes (`notelet:<path>@v<version>`) are relative to
+//! their space, and files that a transport writes outside the store carry no
+//! space; both are the transport's to document. Moving notes between spaces
+//! is an export and an import by hand: no operation does it, and the revisions
+//! stay in the space the notes left (only deleting that space removes them).
 //!
 //! ## Locking
 //!
@@ -70,7 +115,10 @@
 //! field. `Contended` is a create that lost its race twice; `VersionConflict` is the
 //! optimistic lock; `InvalidPath` / `InvalidFilter` / `InvalidTail` / `InvalidLimit` are
 //! validation; `NotFound` is a missing note; `Storage` is everything the
-//! adapter could not do.
+//! adapter could not do. The space errors are `SpaceNotFound` (no such space,
+//! a kind of its own so that nobody takes it for a missing note and creates
+//! the note again), `SpaceExists` (a conflict on the name) and
+//! `InvalidSpaceName` (validation).
 //!
 //! The core never logs. It returns errors; the transport decides what to
 //! record and at which level. A chain may name a path (a constraint message
@@ -84,29 +132,48 @@
 //! | module | role |
 //! |---|---|
 //! | [`domain`] | value types and their validation; no I/O |
-//! | [`port`] | the [`port::NoteRepo`] trait the service depends on |
-//! | [`service`] | [`service::NoteService`]: validation, then one repo call |
+//! | [`port`] | the [`port::NoteRepo`] trait (the notes of one space) and the [`port::Spaces`] trait |
+//! | [`service`] | [`service::NoteService`]: validation, then one repo call; [`service::SpaceService`]: the spaces, and a `NoteService` per space |
 //! | [`pg`] | the Postgres adapter (sqlx); the only module that knows SQL |
-//! | [`memory`] | an in-memory adapter for tests and dry runs |
+//! | [`memory`] | an in-memory adapter for tests and dry runs, the same shape as the Postgres one |
 //!
-//! Everything a transport (the MCP binary) needs is [`service::NoteService`];
-//! it never touches the repository directly.
+//! Everything a transport (the MCP binary) needs is [`service::SpaceService`]
+//! and the [`service::NoteService`] it hands out; it never touches a
+//! repository directly. (The remote and cache adapters of `notelet-mcp` are
+//! the exception that implements [`port::NoteRepo`]; they are stores, not
+//! callers.)
 //!
 //! ## What is deliberately absent
 //!
 //! Tree structure, node types, properties, projections, snapshots, diffs,
-//! tags, a query language, full-text indexing, multiple tables, users.
-//! If a need for one of these appears, the answer is usually a path
-//! convention or a second small tool, not a feature here.
+//! tags, a query language, full-text indexing, users. If a need for one of
+//! these appears, the answer is usually a path convention or a second small
+//! tool, not a feature here.
 //!
-//! There is no namespace above the path: one store is one closed world of
-//! notes. Two sets of notes that must not mix live in two stores, not under
-//! two prefixes (`notelet-mcp` documents this as a space).
+//! Tables: three. `spaces`, and the notes and revisions that belong to a
+//! space. Spaces are in the model (see above); more tables are not.
+//!
+//! **A decided exception: the note keeps a natural key.** The usual rule is
+//! a surrogate id for anything with a lifecycle and a stored identity, and a
+//! natural key alone as primary key is avoided. A note is keyed by
+//! `(space, path)`, with no surrogate, because the path is the identity of a
+//! note, not an attribute that changes (a rename is another note), and
+//! because revisions are found by path: after a delete the history of that
+//! path still answers, and a re-created note continues the version. A
+//! surrogate id would make a deleted and a re-created note two things and
+//! break both. A space does get a surrogate id (`SpaceId`), because its name
+//! can change.
+//!
+//! There is no tool that crosses spaces and no reference between them: two
+//! sets of notes that must not mix are two spaces, and moving a note from one
+//! to another is done by hand outside notelet, on top of `note_dump`.
 //!
 //! The local file projection in `notelet-mcp` (`to_file`, `from_file` and the
 //! conflict file) is an I/O variant of get/put, not a model object, in the
 //! same way as `/ui`: the core knows nothing of it.
 
+#[cfg(test)]
+mod contract_tests;
 pub mod domain;
 pub mod error;
 pub mod memory;
@@ -116,10 +183,10 @@ pub mod service;
 
 pub use domain::{
     DumpEntry, Field, Filter, Note, NoteMeta, NotePath, NoteView, Op, Page, PageOut, Revision,
-    RevisionMeta, SearchHit, Tail, WriteOutcome,
+    RevisionMeta, SearchHit, Space, SpaceId, SpaceName, Tail, WriteOutcome,
 };
 pub use error::CoreError;
-pub use memory::MemoryNoteRepo;
-pub use pg::PgNoteRepo;
-pub use port::{NoteRepo, PutResult};
-pub use service::{History, NoteService};
+pub use memory::{MemoryNoteRepo, MemorySpaces};
+pub use pg::{PgNoteRepo, PgSpaces};
+pub use port::{NoteRepo, OpenSpace, PutResult, Spaces};
+pub use service::{History, NoteService, SpaceNotes, SpaceService};

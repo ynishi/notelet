@@ -2,17 +2,78 @@
 //! the domain types and then makes exactly one repository call. There is no
 //! other logic here on purpose; if a method grows a second step, that step
 //! probably belongs in the domain or the adapter.
+//!
+//! A `NoteService` works inside one space, because the repository it wraps
+//! is the notes of one space ([`NoteRepo`]). [`SpaceService`] is how a
+//! transport gets one: it stands in front of the [`Spaces`] port, hands out
+//! a `NoteService` bound to a named space together with that space's id and
+//! name, and exposes the operations that manage spaces. The transport
+//! therefore touches services only and never a repository; it does not
+//! check a space name itself either (it holds a [`SpaceName`], which cannot
+//! be built unchecked) and does not know what the store does to decide
+//! whether a space exists.
 
 use std::sync::Arc;
 
 use crate::domain::{
     normalize_append, validate_prefix, DumpEntry, Filter, Note, NoteMeta, NotePath, NoteView, Page,
-    PageOut, Revision, RevisionMeta, SearchHit, Tail, WriteOutcome,
+    PageOut, Revision, RevisionMeta, SearchHit, Space, SpaceName, Tail, WriteOutcome,
 };
 use crate::error::CoreError;
-use crate::port::NoteRepo;
+use crate::port::{NoteRepo, Spaces};
 
-/// The application service a transport talks to.
+/// The spaces of a store, as a transport uses them.
+#[derive(Clone)]
+pub struct SpaceService {
+    spaces: Arc<dyn Spaces>,
+}
+
+/// A space opened for use: which space it is, and the service for its notes.
+#[derive(Clone)]
+pub struct SpaceNotes {
+    pub space: Space,
+    pub notes: NoteService,
+}
+
+impl SpaceService {
+    /// Wrap the spaces of a store.
+    pub fn new(spaces: Arc<dyn Spaces>) -> Self {
+        Self { spaces }
+    }
+
+    /// The notes of the space called `name`; [`CoreError::SpaceNotFound`] if
+    /// there is none. Nothing is created.
+    pub async fn open(&self, name: &SpaceName) -> Result<SpaceNotes, CoreError> {
+        let opened = self.spaces.open(name).await?;
+        Ok(SpaceNotes {
+            space: opened.space,
+            notes: NoteService::new(opened.repo),
+        })
+    }
+
+    /// Every space, ordered by name.
+    pub async fn list(&self) -> Result<Vec<Space>, CoreError> {
+        self.spaces.list().await
+    }
+
+    /// Make an empty space; [`CoreError::SpaceExists`] if the name is taken.
+    pub async fn create(&self, name: &SpaceName) -> Result<Space, CoreError> {
+        self.spaces.create(name).await
+    }
+
+    /// Rename a space; its notes and revisions stay with it. See
+    /// [`Spaces::rename`].
+    pub async fn rename(&self, from: &SpaceName, to: &SpaceName) -> Result<Space, CoreError> {
+        self.spaces.rename(from, to).await
+    }
+
+    /// Remove a space with all its notes and revisions. It cannot be undone.
+    pub async fn delete(&self, name: &SpaceName) -> Result<(), CoreError> {
+        self.spaces.delete(name).await
+    }
+}
+
+/// The application service a transport talks to, for the notes of one space.
 #[derive(Clone)]
 pub struct NoteService {
     repo: Arc<dyn NoteRepo>,
@@ -178,10 +239,68 @@ impl NoteService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::MemoryNoteRepo;
+    use crate::memory::{MemoryNoteRepo, MemorySpaces};
 
     fn svc() -> NoteService {
         NoteService::new(Arc::new(MemoryNoteRepo::default()))
+    }
+
+    #[tokio::test]
+    async fn space_service_hands_out_a_service_bound_to_one_space() {
+        let spaces = SpaceService::new(Arc::new(MemorySpaces::default()));
+        let (a, b) = (
+            SpaceName::parse("alpha").unwrap(),
+            SpaceName::parse("beta").unwrap(),
+        );
+        let made = spaces.create(&a).await.unwrap();
+        spaces.create(&b).await.unwrap();
+        assert!(matches!(
+            spaces.create(&a).await,
+            Err(CoreError::SpaceExists(_))
+        ));
+
+        let in_a = spaces.open(&a).await.unwrap();
+        assert_eq!(in_a.space, made);
+        in_a.notes
+            .put("n/x.md", "in alpha", None, "t")
+            .await
+            .unwrap();
+
+        let in_b = spaces.open(&b).await.unwrap();
+        assert!(matches!(
+            in_b.notes.get("n/x.md").await,
+            Err(CoreError::NotFound(_))
+        ));
+        assert!(in_b
+            .notes
+            .list(None, &[], None, None)
+            .await
+            .unwrap()
+            .items
+            .is_empty());
+
+        // opening does not create: a mistyped name is refused, and listed nowhere
+        let typo = SpaceName::parse("alpa").unwrap();
+        assert!(matches!(
+            spaces.open(&typo).await,
+            Err(CoreError::SpaceNotFound(_))
+        ));
+        let listed: Vec<String> = spaces
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name.into_string())
+            .collect();
+        assert_eq!(listed, ["alpha", "beta"]);
+
+        let renamed = spaces
+            .rename(&a, &SpaceName::parse("gamma").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(renamed.id, made.id);
+        spaces.delete(&renamed.name).await.unwrap();
+        assert_eq!(spaces.list().await.unwrap().len(), 1);
     }
 
     fn f(field: &str, op: &str, value: &str) -> FilterInput {

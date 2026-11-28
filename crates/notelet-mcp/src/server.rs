@@ -10,13 +10,31 @@
 //! parsing prose. An `Internal` failure is logged at `error` with its cause
 //! chain and a domain error at `debug`.
 //!
-//! The `updated_by` of a write is the actor of the credential that
-//! authenticated the request ([`crate::auth`]): [`crate::auth::require_bearer`]
-//! leaves it in the HTTP request, rmcp hands the request parts to the tool
-//! through its extensions, and `note_put` / `note_append` / `note_delete`
-//! read it per call (and record it as the `actor` field of their span). A
-//! call with no such actor, i.e. over stdio or on a loopback `serve`
-//! without tokens, writes as the configured fallback (`NOTELET_ACTOR`).
+//! # The space and the actor of a call
+//!
+//! A call reaches one space and writes as one actor, and both come from one
+//! value, the [`Bound`] of the call ([`crate::auth`]). The server holds no
+//! service of its own, only a [`Binding`]: [`crate::auth::require_bearer`]
+//! resolves the request's token to its `Bound` and leaves it in the HTTP
+//! request, rmcp hands the request parts to the tool through its extensions,
+//! and **every** tool, reads and writes alike, asks the binding for the
+//! `Bound` of *this* call (and records the actor as the `actor` field of its
+//! span). So within one MCP session each call is resolved by its own
+//! request's token. Over stdio and on a loopback `serve` without tokens the
+//! binding is fixed at start-up: one space, and the configured actor
+//! (`NOTELET_ACTOR`). A `serve` with tokens has no fixed value, and a call
+//! that arrives without a resolved one is an error (`internal_error`), never
+//! the space or the actor of some default.
+//!
+//! No tool takes a space argument, and none can name another space: which
+//! space a call reaches is decided by the credential or the start-up
+//! configuration only. The one tool that mentions the space is the read-only
+//! `space_current`, which answers `{ "id": <n>, "name": "<name>" }` for the
+//! space of the call, so that an agent knows where it is and a process that
+//! uses this notelet as its store ([`crate::remote`]) learns which space its
+//! token reaches. A write that reaches a space deleted while the process ran
+//! answers `kind: "SpaceNotFound"`, which is not the `NotFound` of a missing
+//! note, so that an agent does not create the note again.
 //!
 //! # What `tools/list` declares
 //!
@@ -115,7 +133,7 @@
 use std::sync::Arc;
 
 use notelet_core::service::{FilterInput, History};
-use notelet_core::{CoreError, NoteService, WriteOutcome};
+use notelet_core::{CoreError, NoteService, Space, SpaceId, SpaceName, WriteOutcome};
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
@@ -127,9 +145,9 @@ use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, RoleServer, ServerHandler};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::auth::{Actor, TokenTable};
+use crate::auth::{Access, Binding, Bound};
 use crate::config::Config;
 use crate::files::{self, FileError, FileRoot};
 use crate::resources;
@@ -153,15 +171,45 @@ const LOCAL_NOTES: &[(&str, &str)] = &[
     ),
 ];
 
-/// The server: a service handle and the fallback actor written to
-/// `updated_by` when the request carries no authenticated actor. `files` is
-/// `Some` in local mode (see the module doc) and holds the file root.
+/// The server: how calls are bound to a space ([`Binding`]) and, in local
+/// mode (see the module doc), the file root. It deliberately holds no
+/// [`NoteService`] and no actor: a handler can only use the [`Bound`] it gets
+/// from [`NoteletMcp::bound`] for its own call, so choosing a space cannot be
+/// forgotten.
 #[derive(Clone)]
 pub struct NoteletMcp {
-    svc: Arc<NoteService>,
-    actor: String,
+    binding: Binding,
     files: Option<Arc<FileRoot>>,
     routes: ToolRouter<Self>,
+}
+
+/// What `space_current` answers, and what [`crate::remote`] reads: a space as
+/// JSON. The domain types carry no serde (see `notelet_core`), so the wire
+/// shape is this DTO, mapped at the boundary.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct SpaceAnswer {
+    pub id: i64,
+    pub name: String,
+}
+
+impl From<&Space> for SpaceAnswer {
+    fn from(space: &Space) -> Self {
+        Self {
+            id: space.id.get(),
+            name: space.name.to_string(),
+        }
+    }
+}
+
+impl SpaceAnswer {
+    /// Back to a [`Space`]; the name is checked again, because it comes from
+    /// another process.
+    pub(crate) fn into_space(self) -> Result<Space, CoreError> {
+        Ok(Space {
+            id: SpaceId::new(self.id),
+            name: SpaceName::parse(&self.name)?,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -435,14 +483,23 @@ fn conflict_fields(
 /// A domain error as a failed tool result with a machine-readable body. A
 /// conflict also carries `current_version` and `expected_version` (`null`
 /// when the caller passed none, i.e. tried to create).
+///
+/// This is the one place a [`CoreError`] becomes a `kind`. The space errors
+/// keep their own meaning: `SpaceNotFound` is a kind of its own and not
+/// `NotFound` (an agent that read "not found" for a note would create it
+/// again, and a write into a space that is gone fails the same way every
+/// time), `SpaceExists` is a `Conflict` on the name, `InvalidSpaceName` is
+/// `Validation`.
 fn core_error(err: CoreError) -> CallToolResult {
     let kind = match &err {
         CoreError::NotFound(_) => "NotFound",
+        CoreError::SpaceNotFound(_) => "SpaceNotFound",
         CoreError::InvalidPath(_)
         | CoreError::InvalidFilter(_)
         | CoreError::InvalidTail(_)
-        | CoreError::InvalidLimit(_) => "Validation",
-        CoreError::VersionConflict { .. } => "Conflict",
+        | CoreError::InvalidLimit(_)
+        | CoreError::InvalidSpaceName(_) => "Validation",
+        CoreError::VersionConflict { .. } | CoreError::SpaceExists(_) => "Conflict",
         CoreError::Contended { .. } | CoreError::Storage(_) => "Internal",
         _ => "Internal",
     };
@@ -500,22 +557,20 @@ fn not_local(what: &str) -> CallToolResult {
 
 #[tool_router]
 impl NoteletMcp {
-    /// Build the server over a service, not in local mode: no file
+    /// Build the server over a binding, not in local mode: no file
     /// parameters, no `note_restore`.
-    pub fn new(svc: Arc<NoteService>, actor: String) -> Self {
+    pub fn new(binding: Binding) -> Self {
         Self {
-            svc,
-            actor,
+            binding,
             files: None,
             routes: Self::router_for(false),
         }
     }
 
     /// Build the server in local mode, with file names relative to `root`.
-    pub fn local(svc: Arc<NoteService>, actor: String, root: FileRoot) -> Self {
+    pub fn local(binding: Binding, root: FileRoot) -> Self {
         Self {
-            svc,
-            actor,
+            binding,
             files: Some(Arc::new(root)),
             routes: Self::router_for(true),
         }
@@ -588,29 +643,52 @@ impl NoteletMcp {
         router
     }
 
-    /// The actor of this call: the one [`crate::auth::require_bearer`] put in
-    /// the HTTP request (rmcp keeps the request parts in the extensions), or
-    /// the fallback when there is none. Recorded on the current span.
-    fn actor_of(&self, ext: &Extensions) -> String {
-        let actor = ext
+    /// The space, actor and service of this call, and nothing else: the one
+    /// [`Bound`] the binding gives for it. For a `serve` with tokens it is the
+    /// value [`crate::auth::require_bearer`] resolved from this request's
+    /// token and put in the HTTP request (rmcp keeps the request parts in the
+    /// extensions); for a fixed binding it is the one made at start-up. A call
+    /// with no resolved value is refused as a server error, not given a
+    /// default. The actor is recorded on the current span.
+    fn bound(&self, ext: &Extensions) -> Result<Bound, McpError> {
+        let requested = ext
             .get::<axum::http::request::Parts>()
-            .and_then(|parts| parts.extensions.get::<Actor>())
-            .map_or(self.actor.as_str(), Actor::as_str);
-        tracing::Span::current().record("actor", actor);
-        actor.to_string()
+            .map(|parts| &parts.extensions);
+        let bound = self.binding.resolve(requested).map_err(|e| {
+            tracing::error!(error = %e, "tool call without a resolved space");
+            McpError::internal_error(e.to_string(), None)
+        })?;
+        tracing::Span::current().record("actor", bound.actor().as_str());
+        Ok(bound)
+    }
+
+    #[tool(
+        annotations(read_only_hint = true, open_world_hint = false),
+        description = "The space this connection is in, as {id, name}. No arguments. Every note, list, search, dump and history you get is of this space only, and no tool takes a space: the space is decided by the credential (or the server's start-up configuration), never by a call. A write that finds this space gone answers kind=SpaceNotFound, which is not a missing note."
+    )]
+    #[tracing::instrument(level = "debug", skip_all, fields(tool = "space_current", actor = tracing::field::Empty))]
+    async fn space_current(&self, ext: Extensions) -> Result<CallToolResult, McpError> {
+        let bound = self.bound(&ext)?;
+        match bound.space().get().await {
+            Ok(space) => ok_json(&SpaceAnswer::from(&space)),
+            Err(e) => Ok(core_error(e)),
+        }
     }
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
         description = "Read one note: path, body (Markdown), version, updated_at, updated_by, size, truncated. Optional tail_lines (>= 1) returns only the last N lines and max_bytes (>= 1) caps the bytes returned, cut on a line start where possible; use them to read the end of a long journal. size is the whole body in bytes (as note_list reports it) and truncated=true means body is only the end of the note. Keep the version if you intend to note_put, but NEVER note_put a body returned with truncated=true: it would replace the whole note with the fragment (to add to a journal use note_append)."
     )]
-    #[tracing::instrument(level = "debug", skip_all, fields(tool = "note_get", path = %p.path))]
+    #[tracing::instrument(level = "debug", skip_all, fields(tool = "note_get", path = %p.path, actor = tracing::field::Empty))]
     async fn note_get(
         &self,
         Parameters(p): Parameters<GetParams>,
+        ext: Extensions,
     ) -> Result<CallToolResult, McpError> {
+        let bound = self.bound(&ext)?;
+        let svc = bound.notes();
         let Some(file) = p.to_file.as_deref() else {
-            return match self.svc.read(&p.path, p.tail_lines, p.max_bytes).await {
+            return match svc.read(&p.path, p.tail_lines, p.max_bytes).await {
                 Ok(n) => ok_json(&n),
                 Err(e) => Ok(core_error(e)),
             };
@@ -627,7 +705,7 @@ impl NoteletMcp {
         if let Err(e) = root.resolve(file) {
             return Ok(file_error(&e));
         }
-        let note = match self.svc.get(&p.path).await {
+        let note = match svc.get(&p.path).await {
             Ok(n) => n,
             Err(e) => return Ok(core_error(e)),
         };
@@ -662,7 +740,8 @@ impl NoteletMcp {
         Parameters(p): Parameters<PutParams>,
         ext: Extensions,
     ) -> Result<CallToolResult, McpError> {
-        let actor = self.actor_of(&ext);
+        let bound = self.bound(&ext)?;
+        let (svc, actor) = (bound.notes(), bound.actor().as_str());
         let mark = p.on_conflict == Some(OnConflict::Mark);
         let root = self.files.as_deref();
         if root.is_none() {
@@ -695,19 +774,13 @@ impl NoteletMcp {
             },
             (None, Some(_), None) => unreachable!("refused above"),
         };
-        match self
-            .svc
-            .put(&p.path, &body, p.expected_version, &actor)
-            .await
-        {
+        match svc.put(&p.path, &body, p.expected_version, actor).await {
             Err(CoreError::VersionConflict {
                 expected, current, ..
             }) if mark => {
                 let file = p.from_file.as_deref().unwrap_or_default();
                 let root = root.expect("mark implies from_file implies local");
-                Ok(self
-                    .mark_conflict(root, file, &p.path, &body, expected, current)
-                    .await)
+                Ok(Self::mark_conflict(svc, root, file, &p.path, &body, expected, current).await)
             }
             other => write_json(other),
         }
@@ -756,8 +829,13 @@ impl NoteletMcp {
         Parameters(p): Parameters<AppendParams>,
         ext: Extensions,
     ) -> Result<CallToolResult, McpError> {
-        let actor = self.actor_of(&ext);
-        write_json(self.svc.append(&p.path, &p.text, &actor).await)
+        let bound = self.bound(&ext)?;
+        write_json(
+            bound
+                .notes()
+                .append(&p.path, &p.text, bound.actor().as_str())
+                .await,
+        )
     }
 
     #[tool(
@@ -775,26 +853,33 @@ impl NoteletMcp {
         Parameters(p): Parameters<DeleteParams>,
         ext: Extensions,
     ) -> Result<CallToolResult, McpError> {
-        let actor = self.actor_of(&ext);
+        let bound = self.bound(&ext)?;
         let Some(expected) = p.expected_version else {
             return Ok(refuse(
                 "note_delete needs expected_version: the version you last read (note_get)",
             ));
         };
-        write_json(self.svc.delete(&p.path, expected, &actor).await)
+        write_json(
+            bound
+                .notes()
+                .delete(&p.path, expected, bound.actor().as_str())
+                .await,
+        )
     }
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
         description = "List notes (path, version, updated_at, updated_by, size in bytes (UTF-8); no body) under a prefix, filtered by ANDed predicates {field, op, value}. Fields: path, updated_at, updated_by. Ops: eq ne like ilike gt lt gte lte. Ordered by path; pass next_cursor as cursor to page (exclusive: the page starts strictly after that path). Default 100, max 1000; a limit outside 1..=1000 is refused (kind=Validation), not clamped. See notelet://guides/filters."
     )]
-    #[tracing::instrument(level = "debug", skip_all, fields(tool = "note_list", prefix = ?p.prefix))]
+    #[tracing::instrument(level = "debug", skip_all, fields(tool = "note_list", prefix = ?p.prefix, actor = tracing::field::Empty))]
     async fn note_list(
         &self,
         Parameters(p): Parameters<ListParams>,
+        ext: Extensions,
     ) -> Result<CallToolResult, McpError> {
-        match self
-            .svc
+        let bound = self.bound(&ext)?;
+        match bound
+            .notes()
             .list(p.prefix.as_deref(), &filters(p.filters), p.limit, p.cursor)
             .await
         {
@@ -807,13 +892,15 @@ impl NoteletMcp {
         annotations(read_only_hint = true, open_world_hint = false),
         description = "Find notes whose path or body contains the text (case-insensitive substring, no wildcards) under a prefix. Returns path, a snippet around the first hit in the body (the start of the body when only the path matches), updated_at. Ordered by path; paged by next_cursor (exclusive: the page starts strictly after that path). Default limit 100, max 1000; a limit outside the range is refused (kind=Validation)."
     )]
-    #[tracing::instrument(level = "debug", skip_all, fields(tool = "note_search", prefix = ?p.prefix))]
+    #[tracing::instrument(level = "debug", skip_all, fields(tool = "note_search", prefix = ?p.prefix, actor = tracing::field::Empty))]
     async fn note_search(
         &self,
         Parameters(p): Parameters<SearchParams>,
+        ext: Extensions,
     ) -> Result<CallToolResult, McpError> {
-        match self
-            .svc
+        let bound = self.bound(&ext)?;
+        match bound
+            .notes()
             .search(&p.text, p.prefix.as_deref(), p.limit, p.cursor)
             .await
         {
@@ -826,13 +913,15 @@ impl NoteletMcp {
         annotations(read_only_hint = true, open_world_hint = false),
         description = "Bodies that note_put replaced or note_delete removed for this path, newest first (default 20, max 50; a limit outside 1..=50 is refused with kind=Validation). Appends do not create history. include_body=false returns only path, version, updated_at, updated_by, size (bytes, UTF-8)."
     )]
-    #[tracing::instrument(level = "debug", skip_all, fields(tool = "note_history", path = %p.path))]
+    #[tracing::instrument(level = "debug", skip_all, fields(tool = "note_history", path = %p.path, actor = tracing::field::Empty))]
     async fn note_history(
         &self,
         Parameters(p): Parameters<HistoryParams>,
+        ext: Extensions,
     ) -> Result<CallToolResult, McpError> {
-        match self
-            .svc
+        let bound = self.bound(&ext)?;
+        match bound
+            .notes()
             .history(&p.path, p.limit, p.include_body.unwrap_or(true))
             .await
         {
@@ -846,12 +935,18 @@ impl NoteletMcp {
         annotations(read_only_hint = true, open_world_hint = false),
         description = "Paths and full bodies under a prefix, ordered by path and paged: default 20, max 100 (bodies are heavy; a limit outside 1..=100 is refused with kind=Validation); pass next_cursor as cursor (exclusive). For backups, exports, or leaving notelet: the result is a file tree."
     )]
-    #[tracing::instrument(level = "debug", skip_all, fields(tool = "note_dump", prefix = ?p.prefix))]
+    #[tracing::instrument(level = "debug", skip_all, fields(tool = "note_dump", prefix = ?p.prefix, actor = tracing::field::Empty))]
     async fn note_dump(
         &self,
         Parameters(p): Parameters<DumpParams>,
+        ext: Extensions,
     ) -> Result<CallToolResult, McpError> {
-        match self.svc.dump(p.prefix.as_deref(), p.limit, p.cursor).await {
+        let bound = self.bound(&ext)?;
+        match bound
+            .notes()
+            .dump(p.prefix.as_deref(), p.limit, p.cursor)
+            .await
+        {
             Ok(page) => ok_json(&page),
             Err(e) => Ok(core_error(e)),
         }
@@ -864,7 +959,7 @@ impl NoteletMcp {
     /// not possible the answer is the plain conflict with `marked: false`
     /// and the reason in the message.
     async fn mark_conflict(
-        &self,
+        svc: &NoteService,
         root: &FileRoot,
         file: &str,
         path: &str,
@@ -888,12 +983,12 @@ impl NoteletMcp {
                 extra,
             )
         };
-        let theirs = match self.svc.get(path).await {
+        let theirs = match svc.get(path).await {
             Ok(n) => n,
             Err(e) => return unmarked(current, &format!("the note could not be read back ({e})")),
         };
         let base = match expected {
-            Some(v) => self.base_of(path, v).await,
+            Some(v) => Self::base_of(svc, path, v).await,
             None => None,
         };
         let theirs_version = theirs.version;
@@ -923,13 +1018,12 @@ impl NoteletMcp {
     /// The metadata list finds the version (and only the version: a note
     /// deleted and created again continues its numbering, so a version names
     /// one body); then the bodies are read up to that revision.
-    async fn base_of(&self, path: &str, version: i64) -> Option<(i64, String)> {
-        let History::Meta(metas) = self.svc.history(path, Some(50), false).await.ok()? else {
+    async fn base_of(svc: &NoteService, path: &str, version: i64) -> Option<(i64, String)> {
+        let History::Meta(metas) = svc.history(path, Some(50), false).await.ok()? else {
             return None;
         };
         let at = metas.iter().position(|r| r.version == version)?;
-        let History::Full(revs) = self
-            .svc
+        let History::Full(revs) = svc
             .history(path, Some(u32::try_from(at + 1).ok()?), true)
             .await
             .ok()?
@@ -987,19 +1081,16 @@ impl ServerHandler for NoteletMcp {
 // transports
 // ---------------------------------------------------------------------------
 
-/// Serve over stdio for one local client. Local mode (files under `root`)
-/// is on when a root is given.
-pub async fn run_stdio(
-    svc: Arc<NoteService>,
-    actor: String,
-    root: Option<FileRoot>,
-) -> anyhow::Result<()> {
+/// Serve over stdio for one local client, in the one space of `bound`. Local
+/// mode (files under `root`) is on when a root is given.
+pub async fn run_stdio(bound: Bound, root: Option<FileRoot>) -> anyhow::Result<()> {
     use rmcp::{transport::stdio, ServiceExt};
+    let binding = Binding::Fixed(bound);
     let server = match root {
-        Some(root) => NoteletMcp::local(svc, actor, root),
+        Some(root) => NoteletMcp::local(binding, root),
         None => {
             tracing::info!("file projection off: NOTELET_FILE_ROOT is not set");
-            NoteletMcp::new(svc, actor)
+            NoteletMcp::new(binding)
         }
     };
     let service = server.serve(stdio()).await?;
@@ -1008,61 +1099,68 @@ pub async fn run_stdio(
 }
 
 /// The file root of a `serve` in local mode, or why there is none: local
-/// mode needs a loopback bind, `NOTELET_FILE_ROOT`, and at least one token.
-pub(crate) fn local_root(cfg: &Config) -> Result<FileRoot, &'static str> {
+/// mode needs a loopback bind, `NOTELET_FILE_ROOT`, and at least one token
+/// (`authenticated`, see [`Access::is_authenticated`]).
+pub(crate) fn local_root(cfg: &Config, authenticated: bool) -> Result<FileRoot, &'static str> {
     if !cfg.bind.ip().is_loopback() {
         return Err("the bind address is not loopback");
     }
     let Some(root) = &cfg.file_root else {
         return Err("NOTELET_FILE_ROOT is not set");
     };
-    if cfg.tokens.is_empty() {
+    if !authenticated {
         return Err("no token is configured");
     }
     Ok(FileRoot::new(root.clone()))
 }
 
 /// Serve over streamable HTTP at `/mcp`, with `/healthz` open, a listed
-/// bearer token required on `/mcp` when any token is configured. The
-/// read-only browser view ([`crate::ui`]) is merged in under `/ui`, behind
-/// HTTP Basic with the same tokens. Local mode is decided by [`local_root`];
-/// when it is off the reason is logged once.
-pub async fn run_http(svc: Arc<NoteService>, cfg: Config) -> anyhow::Result<()> {
-    match local_root(&cfg) {
+/// bearer token required on `/mcp` when any token is configured (which also
+/// decides the space and the actor of each call). The read-only browser view
+/// ([`crate::ui`]) is merged in under `/ui`, behind HTTP Basic with the same
+/// tokens. Local mode is decided by [`local_root`]; when it is off the reason
+/// is logged once.
+pub async fn run_http(access: Access, cfg: Config) -> anyhow::Result<()> {
+    match local_root(&cfg, access.is_authenticated()) {
         Ok(_) => tracing::info!("file projection on"),
         Err(why) => tracing::info!("file projection off: {why}"),
     }
-    let router = build_router(svc, &cfg);
+    let router = build_router(&access, &cfg);
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     tracing::info!(
         bind = %cfg.bind,
-        auth = if cfg.tokens.is_empty() { "none (loopback)" } else { "bearer" },
-        tokens = cfg.tokens.len(),
-        "serving notelet MCP at /mcp, read-only view at /ui/"
+        auth = if access.is_authenticated() { "bearer" } else { "none (loopback)" },
+        tokens = match &access {
+            Access::Tokens(resolver) => resolver.len(),
+            Access::Open(_) => 0,
+        },
+        "serving notelet MCP at /mcp, read-only view at /ui/s/<space>/"
     );
     axum::serve(listener, router).await?;
     Ok(())
 }
 
 /// The full HTTP router `run_http` serves: `/healthz` (open), `/mcp`
-/// (bearer when tokens are set, which also selects the write actor) and
-/// `/ui` (Basic when tokens are set, loopback `Host` only otherwise). Split
-/// out so tests can drive it without binding a socket.
-pub(crate) fn build_router(svc: Arc<NoteService>, cfg: &Config) -> axum::Router {
-    let actor = cfg.actor.clone();
-    let root = local_root(cfg).ok();
-    let ui = crate::ui::router(svc.clone(), cfg.tokens.clone());
+/// (bearer when tokens are set; the token resolves to the space, actor and
+/// service of the call) and `/ui` (Basic when tokens are set, loopback `Host`
+/// only otherwise; every URL carries its space). Both doors are built from
+/// the one [`Access`], so they agree on who may call and what they reach.
+/// Split out so tests can drive it without binding a socket.
+pub(crate) fn build_router(access: &Access, cfg: &Config) -> axum::Router {
+    let root = local_root(cfg, access.is_authenticated()).ok();
+    let ui = crate::ui::router(access.clone());
     let mut http_config = StreamableHttpServerConfig::default();
     http_config.json_response = true;
     if !cfg.bind.ip().is_loopback() {
         // bearer replaces the loopback-only Host check for hosted binds
         http_config.allowed_hosts.clear();
     }
+    let binding = access.binding();
     let mcp = StreamableHttpService::new(
         move || {
             Ok(match &root {
-                Some(root) => NoteletMcp::local(svc.clone(), actor.clone(), root.clone()),
-                None => NoteletMcp::new(svc.clone(), actor.clone()),
+                Some(root) => NoteletMcp::local(binding.clone(), root.clone()),
+                None => NoteletMcp::new(binding.clone()),
             })
         },
         Arc::new(LocalSessionManager::default()),
@@ -1070,12 +1168,12 @@ pub(crate) fn build_router(svc: Arc<NoteService>, cfg: &Config) -> axum::Router 
     );
 
     let mut mcp_router = axum::Router::new().nest_service("/mcp", mcp);
-    if !cfg.tokens.is_empty() {
-        let tokens: Arc<TokenTable> = Arc::new(cfg.tokens.clone());
+    if let Access::Tokens(resolver) = access {
+        let resolver = Arc::clone(resolver);
         mcp_router = mcp_router.layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
-                let tokens = Arc::clone(&tokens);
-                async move { crate::auth::require_bearer(tokens, req, next).await }
+                let resolver = Arc::clone(&resolver);
+                async move { crate::auth::require_bearer(resolver, req, next).await }
             },
         ));
     }
@@ -1088,11 +1186,18 @@ pub(crate) fn build_router(svc: Arc<NoteService>, cfg: &Config) -> axum::Router 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notelet_core::MemoryNoteRepo;
+    use crate::auth::testing;
+
+    /// A server fixed to one space `alpha`, writing as `test`, and the
+    /// service of that space (to look at what the server stored).
+    fn fixture() -> (NoteletMcp, NoteService) {
+        let bound = testing::bound("alpha", "test");
+        let svc = bound.notes().clone();
+        (NoteletMcp::new(Binding::Fixed(bound)), svc)
+    }
 
     fn server() -> NoteletMcp {
-        let svc = Arc::new(NoteService::new(Arc::new(MemoryNoteRepo::default())));
-        NoteletMcp::new(svc, "test".into())
+        fixture().0
     }
 
     #[test]
@@ -1128,7 +1233,13 @@ mod tests {
     fn tools_list_carries_annotations() {
         let (t, f) = (Some(true), Some(false));
         for local in [false, true] {
-            for name in ["note_list", "note_search", "note_history", "note_dump"] {
+            for name in [
+                "note_list",
+                "note_search",
+                "note_history",
+                "note_dump",
+                "space_current",
+            ] {
                 assert_eq!(hints(local, name), [t, None, None, f], "{name}");
             }
             for name in ["note_put", "note_delete"] {
@@ -1140,6 +1251,121 @@ mod tests {
         // note_get reads on the public router and writes `to_file` on the local one
         assert_eq!(hints(false, "note_get"), [t, None, None, f]);
         assert_eq!(hints(true, "note_get"), [f, t, t, f]);
+    }
+
+    /// Every property name in a JSON schema, at any depth (`$defs` included).
+    fn all_property_names(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::Object(props)) = map.get("properties") {
+                    out.extend(props.keys().cloned());
+                }
+                for child in map.values() {
+                    all_property_names(child, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    all_property_names(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Which space a call reaches is decided by the entry point, never by an
+    /// argument: no tool, in either router, has an input property that names
+    /// a space.
+    #[test]
+    fn no_tool_input_schema_names_a_space() {
+        for local in [false, true] {
+            let tools = NoteletMcp::router_for(local).list_all();
+            assert!(tools.iter().any(|t| t.name == "space_current"));
+            for t in tools {
+                let mut names = Vec::new();
+                all_property_names(
+                    &serde_json::Value::Object((*t.input_schema).clone()),
+                    &mut names,
+                );
+                for n in names {
+                    assert!(
+                        !n.to_ascii_lowercase().contains("space"),
+                        "{} (local: {local}) takes {n}",
+                        t.name
+                    );
+                }
+            }
+        }
+        // and space_current itself takes nothing
+        assert!(property_names(&tool(false, "space_current")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn space_current_answers_the_space_of_the_call() {
+        let s = server();
+        let r = s.space_current(Extensions::default()).await.unwrap();
+        let answer = json_of(&r);
+        // the exact answer, as an agent reads it
+        eprintln!("space_current answers: {}", text_of(&r));
+        assert_eq!(answer, serde_json::json!({"id": 1, "name": "alpha"}));
+    }
+
+    #[tokio::test]
+    async fn space_errors_keep_their_own_kinds() {
+        let kind = |e: CoreError| {
+            let r = core_error(e);
+            assert_eq!(r.is_error, Some(true));
+            let v: serde_json::Value = serde_json::from_str(&text_of(&r)).unwrap();
+            v["kind"].as_str().unwrap().to_string()
+        };
+        assert_eq!(kind(CoreError::NotFound("n/a.md".into())), "NotFound");
+        // a space that is gone is not "a note is missing"
+        assert_eq!(
+            kind(CoreError::SpaceNotFound("alpha".into())),
+            "SpaceNotFound"
+        );
+        assert_eq!(kind(CoreError::SpaceExists("alpha".into())), "Conflict");
+        assert_eq!(
+            kind(CoreError::InvalidSpaceName("Alpha".into())),
+            "Validation"
+        );
+    }
+
+    /// A write that reaches a space deleted under the running server answers
+    /// `SpaceNotFound` through the tool, not `NotFound` and not `Internal`.
+    #[tokio::test]
+    async fn a_write_into_a_deleted_space_is_space_not_found() {
+        use notelet_core::{MemorySpaces, SpaceService};
+        let spaces = SpaceService::new(Arc::new(MemorySpaces::default()));
+        let alpha = SpaceName::parse("alpha").unwrap();
+        spaces.create(&alpha).await.unwrap();
+        let bound = Bound::open(&spaces, &alpha, crate::auth::Actor::new("t"))
+            .await
+            .unwrap();
+        let s = NoteletMcp::new(Binding::Fixed(bound));
+        assert_ne!(
+            put_note(&s, "n/a.md", "x", None).await.unwrap().is_error,
+            Some(true)
+        );
+
+        spaces.delete(&alpha).await.unwrap();
+        for r in [
+            put_note(&s, "n/a.md", "y", Some(1)).await.unwrap(),
+            put_note(&s, "n/b.md", "y", None).await.unwrap(),
+            s.note_append(
+                Parameters(AppendParams {
+                    path: "n/b.md".into(),
+                    text: "y".into(),
+                }),
+                Extensions::default(),
+            )
+            .await
+            .unwrap(),
+        ] {
+            assert_eq!(r.is_error, Some(true));
+            let v: serde_json::Value = serde_json::from_str(&text_of(&r)).unwrap();
+            assert_eq!(v["kind"], "SpaceNotFound", "{v}");
+        }
     }
 
     /// The schema of `$defs.<def>` or of the property itself.
@@ -1244,51 +1470,66 @@ mod tests {
         };
         for limit in [0, 1001] {
             let r = s
-                .note_list(Parameters(ListParams {
-                    limit: Some(limit),
-                    ..Default::default()
-                }))
+                .note_list(
+                    Parameters(ListParams {
+                        limit: Some(limit),
+                        ..Default::default()
+                    }),
+                    Extensions::default(),
+                )
                 .await
                 .unwrap();
             assert_eq!(kind(r), "Validation", "list {limit}");
             let r = s
-                .note_search(Parameters(SearchParams {
-                    text: "x".into(),
-                    prefix: None,
-                    limit: Some(limit),
-                    cursor: None,
-                }))
+                .note_search(
+                    Parameters(SearchParams {
+                        text: "x".into(),
+                        prefix: None,
+                        limit: Some(limit),
+                        cursor: None,
+                    }),
+                    Extensions::default(),
+                )
                 .await
                 .unwrap();
             assert_eq!(kind(r), "Validation", "search {limit}");
         }
         for limit in [0, 101] {
             let r = s
-                .note_dump(Parameters(DumpParams {
-                    limit: Some(limit),
-                    ..Default::default()
-                }))
+                .note_dump(
+                    Parameters(DumpParams {
+                        limit: Some(limit),
+                        ..Default::default()
+                    }),
+                    Extensions::default(),
+                )
                 .await
                 .unwrap();
             assert_eq!(kind(r), "Validation", "dump {limit}");
         }
         for limit in [0, 51] {
             let r = s
-                .note_history(Parameters(HistoryParams {
-                    path: "n/a.md".into(),
-                    limit: Some(limit),
-                    include_body: None,
-                }))
+                .note_history(
+                    Parameters(HistoryParams {
+                        path: "n/a.md".into(),
+                        limit: Some(limit),
+                        include_body: None,
+                    }),
+                    Extensions::default(),
+                )
                 .await
                 .unwrap();
             assert_eq!(kind(r), "Validation", "history {limit}");
         }
         // the bounds themselves are accepted
         let r = s
-            .note_list(Parameters(ListParams {
-                limit: Some(1000),
-                ..Default::default()
-            }))
+            .note_list(
+                Parameters(ListParams {
+                    limit: Some(1000),
+                    ..Default::default()
+                }),
+                Extensions::default(),
+            )
             .await
             .unwrap();
         assert_ne!(r.is_error, Some(true));
@@ -1397,7 +1638,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_without_expected_version_is_validation() {
-        let s = server();
+        let (s, svc) = fixture();
         put_note(&s, "n/d.md", "keep", None).await.unwrap();
         let r = s
             .note_delete(
@@ -1412,7 +1653,7 @@ mod tests {
         assert_eq!(r.is_error, Some(true));
         let body: serde_json::Value = serde_json::from_str(&text_of(&r)).unwrap();
         assert_eq!(body["kind"], "Validation");
-        assert!(s.svc.get("n/d.md").await.is_ok());
+        assert!(svc.get("n/d.md").await.is_ok());
     }
 
     #[tokio::test]
@@ -1432,12 +1673,15 @@ mod tests {
         );
         assert_eq!(w["version"], 1);
         let r = s
-            .note_get(Parameters(GetParams {
-                path: "n/d.md".into(),
-                tail_lines: None,
-                max_bytes: None,
-                to_file: None,
-            }))
+            .note_get(
+                Parameters(GetParams {
+                    path: "n/d.md".into(),
+                    tail_lines: None,
+                    max_bytes: None,
+                    to_file: None,
+                }),
+                Extensions::default(),
+            )
             .await
             .unwrap();
         assert_eq!(r.is_error, Some(true));
@@ -1445,11 +1689,14 @@ mod tests {
         assert_eq!(body["kind"], "NotFound");
 
         let h = json_of(
-            &s.note_history(Parameters(HistoryParams {
-                path: "n/d.md".into(),
-                limit: None,
-                include_body: Some(false),
-            }))
+            &s.note_history(
+                Parameters(HistoryParams {
+                    path: "n/d.md".into(),
+                    limit: None,
+                    include_body: Some(false),
+                }),
+                Extensions::default(),
+            )
             .await
             .unwrap(),
         );
@@ -1457,13 +1704,24 @@ mod tests {
         assert!(h[0].get("body").is_none());
     }
 
-    fn get(path: &str, tail_lines: Option<u32>, max_bytes: Option<u32>) -> Parameters<GetParams> {
-        Parameters(GetParams {
-            path: path.into(),
-            tail_lines,
-            max_bytes,
-            to_file: None,
-        })
+    /// `note_get` of `path` with no extensions (a fixed binding).
+    async fn read(
+        s: &NoteletMcp,
+        path: &str,
+        tail_lines: Option<u32>,
+        max_bytes: Option<u32>,
+    ) -> CallToolResult {
+        s.note_get(
+            Parameters(GetParams {
+                path: path.into(),
+                tail_lines,
+                max_bytes,
+                to_file: None,
+            }),
+            Extensions::default(),
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -1471,19 +1729,19 @@ mod tests {
         let s = server();
         put_note(&s, "n/j.md", "l1\nl2\nl3\n", None).await.unwrap();
 
-        let whole = json_of(&s.note_get(get("n/j.md", None, None)).await.unwrap());
+        let whole = json_of(&read(&s, "n/j.md", None, None).await);
         assert_eq!(whole["body"], "l1\nl2\nl3\n");
         assert_eq!(whole["size"], 9);
         assert_eq!(whole["truncated"], false);
 
-        let r = s.note_get(get("n/j.md", Some(2), None)).await.unwrap();
+        let r = read(&s, "n/j.md", Some(2), None).await;
         let t = json_of(&r);
         assert_eq!(t["body"], "l2\nl3\n");
         assert_eq!(t["size"], 9);
         assert_eq!(t["truncated"], true);
         assert_eq!(t["version"], 1);
 
-        let c = json_of(&s.note_get(get("n/j.md", Some(3), Some(4))).await.unwrap());
+        let c = json_of(&read(&s, "n/j.md", Some(3), Some(4)).await);
         assert_eq!(c["body"], "l3\n");
         assert_eq!(c["truncated"], true);
     }
@@ -1493,7 +1751,7 @@ mod tests {
         let s = server();
         put_note(&s, "n/j.md", "x\n", None).await.unwrap();
         for (l, m) in [(Some(0), None), (None, Some(0))] {
-            let r = s.note_get(get("n/j.md", l, m)).await.unwrap();
+            let r = read(&s, "n/j.md", l, m).await;
             assert_eq!(r.is_error, Some(true));
             let body: serde_json::Value = serde_json::from_str(&text_of(&r)).unwrap();
             assert_eq!(body["kind"], "Validation");
@@ -1503,15 +1761,7 @@ mod tests {
     #[tokio::test]
     async fn invalid_path_is_validation() {
         let s = server();
-        let r = s
-            .note_get(Parameters(GetParams {
-                path: "../etc".into(),
-                tail_lines: None,
-                max_bytes: None,
-                to_file: None,
-            }))
-            .await
-            .unwrap();
+        let r = read(&s, "../etc", None, None).await;
         assert_eq!(r.is_error, Some(true));
         let body: serde_json::Value = serde_json::from_str(&text_of(&r)).unwrap();
         assert_eq!(body["kind"], "Validation");
@@ -1532,20 +1782,26 @@ mod tests {
             .unwrap();
         }
         let list = s
-            .note_list(Parameters(ListParams {
-                prefix: Some("projects/".into()),
-                ..Default::default()
-            }))
+            .note_list(
+                Parameters(ListParams {
+                    prefix: Some("projects/".into()),
+                    ..Default::default()
+                }),
+                Extensions::default(),
+            )
             .await
             .unwrap();
         assert_ne!(list.is_error, Some(true));
         let found = s
-            .note_search(Parameters(SearchParams {
-                text: "BETA".into(),
-                prefix: None,
-                limit: None,
-                cursor: None,
-            }))
+            .note_search(
+                Parameters(SearchParams {
+                    text: "BETA".into(),
+                    prefix: None,
+                    limit: None,
+                    cursor: None,
+                }),
+                Extensions::default(),
+            )
             .await
             .unwrap();
         assert!(text_of(&found).contains("projects/x/journal.md"));
@@ -1768,10 +2024,10 @@ mod tests {
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
-    use crate::auth::digest;
+    use crate::auth::{digest, Actor, Grant, Resolver, TokenTable};
     use axum::body::Body;
     use axum::http::{header, Request, StatusCode};
-    use notelet_core::MemoryNoteRepo;
+    use notelet_core::{MemorySpaces, SpaceService};
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
@@ -1779,26 +2035,44 @@ mod boundary_tests {
     // base64("anyone:secret")
     const BASIC_GOOD: &str = "Basic YW55b25lOnNlY3JldA==";
 
-    fn config(entries: &[(&str, &str)]) -> Config {
-        let mut tokens = TokenTable::default();
-        for (token, actor) in entries {
-            assert!(tokens.insert(digest(token), Actor::new(actor)));
-        }
+    fn config() -> Config {
         Config {
-            tokens,
             bind: "127.0.0.1:0".parse().unwrap(),
             actor: "fallback".into(),
             file_root: None,
         }
     }
 
-    fn app_with(entries: &[(&str, &str)]) -> (axum::Router, Arc<NoteService>) {
-        let svc = Arc::new(NoteService::new(Arc::new(MemoryNoteRepo::default())));
-        (build_router(svc.clone(), &config(entries)), svc)
+    fn name(s: &str) -> SpaceName {
+        SpaceName::parse(s).unwrap()
     }
 
-    fn app() -> axum::Router {
-        app_with(&[(TOKEN, "test")]).0
+    /// A memory store with the spaces the entries name (`(token, space,
+    /// actor)`), and the router that serves them with those tokens.
+    async fn world(entries: &[(&str, &str, &str)]) -> (axum::Router, SpaceService) {
+        let spaces = SpaceService::new(Arc::new(MemorySpaces::default()));
+        let mut table = TokenTable::default();
+        for (token, space, actor) in entries {
+            if spaces.open(&name(space)).await.is_err() {
+                spaces.create(&name(space)).await.unwrap();
+            }
+            assert!(table.insert(
+                digest(token),
+                Grant::for_test(name(space), Actor::new(actor)),
+            ));
+        }
+        let resolver = Resolver::open(table, &spaces).await.unwrap();
+        let access = Access::Tokens(Arc::new(resolver));
+        (build_router(&access, &config()), spaces)
+    }
+
+    /// The service of `space` in the memory store.
+    async fn notes_of(spaces: &SpaceService, space: &str) -> NoteService {
+        spaces.open(&name(space)).await.unwrap().notes
+    }
+
+    async fn app() -> axum::Router {
+        world(&[(TOKEN, "alpha", "test")]).await.0
     }
 
     async fn status(method: &str, uri: &str, auth: Option<&str>) -> StatusCode {
@@ -1810,6 +2084,7 @@ mod boundary_tests {
             req = req.header(header::AUTHORIZATION, a);
         }
         app()
+            .await
             .oneshot(req.body(Body::empty()).unwrap())
             .await
             .unwrap()
@@ -1834,11 +2109,11 @@ mod boundary_tests {
     async fn bearer_does_not_satisfy_the_ui_basic_check() {
         let bearer = format!("Bearer {TOKEN}");
         assert_eq!(
-            status("GET", "/ui/", Some(&bearer)).await,
+            status("GET", "/ui/s/alpha/", Some(&bearer)).await,
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
-            status("GET", "/ui/", Some(BASIC_GOOD)).await,
+            status("GET", "/ui/s/alpha/", Some(BASIC_GOOD)).await,
             StatusCode::OK
         );
     }
@@ -1876,7 +2151,15 @@ mod boundary_tests {
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await
             .unwrap();
-        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        // a JSON body, or the `data:` events of an event stream
+        let text = String::from_utf8_lossy(&bytes);
+        let value = serde_json::from_str(&text).unwrap_or_else(|_| {
+            text.lines()
+                .filter_map(|l| l.strip_prefix("data:"))
+                .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
+                .find(|v| v.get("result").is_some() || v.get("error").is_some())
+                .unwrap_or(Value::Null)
+        });
         (status, sid, value)
     }
 
@@ -1933,7 +2216,9 @@ mod boundary_tests {
 
     #[tokio::test]
     async fn updated_by_is_the_actor_of_the_token_on_each_write() {
-        let (app, svc) = app_with(&[("token-a", "alice"), ("token-b", "bob")]);
+        let (app, spaces) =
+            world(&[("token-a", "alpha", "alice"), ("token-b", "alpha", "bob")]).await;
+        let svc = notes_of(&spaces, "alpha").await;
         let a = open_session(&app, "token-a").await;
         let b = open_session(&app, "token-b").await;
 
@@ -2063,13 +2348,18 @@ mod boundary_tests {
     async fn delete_actor_is_recorded_on_the_span() {
         install_actor_spy();
         ACTORS.with(|a| a.borrow_mut().clear());
-        let svc = Arc::new(NoteService::new(Arc::new(MemoryNoteRepo::default())));
-        svc.put("n/d.md", "x", None, "alice").await.unwrap();
-        let s = NoteletMcp::new(svc, "fallback".into());
+        // the call carries the Bound of a token of `bob`, as the middleware leaves it
+        let bound = crate::auth::testing::bound("alpha", "bob");
+        bound
+            .notes()
+            .put("n/d.md", "x", None, "alice")
+            .await
+            .unwrap();
+        let s = NoteletMcp::new(Binding::PerRequest);
         let mut ext = Extensions::default();
         ext.insert(
             Request::builder()
-                .extension(Actor::new("bob"))
+                .extension(bound)
                 .body(())
                 .unwrap()
                 .into_parts()
@@ -2089,7 +2379,8 @@ mod boundary_tests {
 
     #[tokio::test]
     async fn unknown_token_is_401_and_writes_nothing() {
-        let (app, svc) = app_with(&[("token-a", "alice")]);
+        let (app, spaces) = world(&[("token-a", "alpha", "alice")]).await;
+        let svc = notes_of(&spaces, "alpha").await;
         let sid = open_session(&app, "token-a").await;
         let (st, _, _) = rpc(
             &app,
@@ -2107,7 +2398,8 @@ mod boundary_tests {
     #[tokio::test]
     async fn legacy_single_token_writes_as_the_fallback_actor() {
         // what `from_env` builds for NOTELET_TOKEN alone (see config tests)
-        let (app, svc) = app_with(&[("legacy", "fallback")]);
+        let (app, spaces) = world(&[("legacy", "alpha", "fallback")]).await;
+        let svc = notes_of(&spaces, "alpha").await;
         let sid = open_session(&app, "legacy").await;
         call_tool(
             &app,
@@ -2124,8 +2416,9 @@ mod boundary_tests {
     #[tokio::test]
     async fn without_http_parts_the_fallback_actor_is_used() {
         // stdio, and a tokenless loopback `serve`: nothing in the extensions
-        let svc = Arc::new(NoteService::new(Arc::new(MemoryNoteRepo::default())));
-        let s = NoteletMcp::new(svc.clone(), "fallback".into());
+        let bound = crate::auth::testing::bound("alpha", "fallback");
+        let svc = bound.notes().clone();
+        let s = NoteletMcp::new(Binding::Fixed(bound));
         s.note_put(
             Parameters(PutParams {
                 path: "n/s.md".into(),
@@ -2153,6 +2446,270 @@ mod boundary_tests {
         .await
         .unwrap();
         assert_eq!(updated_by(&svc, "n/s.md").await, "fallback");
+    }
+
+    /// The JSON a successful `tools/call` answered (its one text block).
+    fn answer(v: &Value) -> Value {
+        let text = v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no text block in {v}"));
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// Two spaces, one token each (`token-a` -> alpha as alice, `token-b` ->
+    /// beta as bob), and one more token of alpha (`token-a2`, carol).
+    async fn two_spaces() -> (axum::Router, SpaceService) {
+        world(&[
+            ("token-a", "alpha", "alice"),
+            ("token-b", "beta", "bob"),
+            ("token-a2", "alpha", "carol"),
+        ])
+        .await
+    }
+
+    #[tokio::test]
+    async fn space_current_answers_per_token() {
+        let (app, _spaces) = two_spaces().await;
+        let a = open_session(&app, "token-a").await;
+        let b = open_session(&app, "token-b").await;
+        let sa = answer(&call_tool(&app, "token-a", &a, 2, "space_current", json!({})).await);
+        let sb = answer(&call_tool(&app, "token-b", &b, 2, "space_current", json!({})).await);
+        assert_eq!(sa["name"], "alpha");
+        assert_eq!(sb["name"], "beta");
+        assert_ne!(sa["id"], sb["id"]);
+        // a second token of the same space is in the same space
+        let a2 = open_session(&app, "token-a2").await;
+        let sa2 = answer(&call_tool(&app, "token-a2", &a2, 2, "space_current", json!({})).await);
+        assert_eq!(sa2, sa);
+    }
+
+    #[tokio::test]
+    async fn a_token_reads_only_its_own_space_through_every_read_tool() {
+        let (app, spaces) = two_spaces().await;
+        let (a, b) = (
+            open_session(&app, "token-a").await,
+            open_session(&app, "token-b").await,
+        );
+        // the same path in both spaces is two notes
+        call_tool(
+            &app,
+            "token-a",
+            &a,
+            2,
+            "note_put",
+            json!({"path": "n/same.md", "body": "needle in alpha"}),
+        )
+        .await;
+        call_tool(
+            &app,
+            "token-b",
+            &b,
+            2,
+            "note_put",
+            json!({"path": "n/same.md", "body": "needle in beta"}),
+        )
+        .await;
+        call_tool(
+            &app,
+            "token-a",
+            &a,
+            3,
+            "note_put",
+            json!({"path": "n/only-a.md", "body": "needle only alpha"}),
+        )
+        .await;
+        assert_eq!(
+            notes_of(&spaces, "alpha")
+                .await
+                .get("n/same.md")
+                .await
+                .unwrap()
+                .body,
+            "needle in alpha"
+        );
+        assert_eq!(
+            notes_of(&spaces, "beta")
+                .await
+                .get("n/same.md")
+                .await
+                .unwrap()
+                .body,
+            "needle in beta"
+        );
+
+        // alpha replaces its note once: alpha has a revision of `n/same.md`,
+        // beta, which only created it, has none
+        call_tool(
+            &app,
+            "token-a",
+            &a,
+            4,
+            "note_put",
+            json!({"path": "n/same.md", "body": "needle in alpha, second", "expected_version": 1}),
+        )
+        .await;
+
+        for (token, sid, own_body, revisions) in [
+            ("token-a", &a, "needle in alpha, second", 1),
+            ("token-b", &b, "needle in beta", 0),
+        ] {
+            let got = answer(
+                &call_tool(
+                    &app,
+                    token,
+                    sid,
+                    10,
+                    "note_get",
+                    json!({"path": "n/same.md"}),
+                )
+                .await,
+            );
+            assert_eq!(got["body"], own_body);
+            let hist = answer(
+                &call_tool(
+                    &app,
+                    token,
+                    sid,
+                    11,
+                    "note_history",
+                    json!({"path": "n/same.md"}),
+                )
+                .await,
+            );
+            let hist = hist.as_array().expect("a list of revisions");
+            assert_eq!(hist.len(), revisions, "{token}: {hist:?}");
+            if revisions == 1 {
+                assert_eq!(hist[0]["body"], "needle in alpha");
+            }
+            let found = answer(
+                &call_tool(
+                    &app,
+                    token,
+                    sid,
+                    12,
+                    "note_search",
+                    json!({"text": "needle"}),
+                )
+                .await,
+            );
+            let dumped = answer(&call_tool(&app, token, sid, 13, "note_dump", json!({})).await);
+            let listed = answer(&call_tool(&app, token, sid, 14, "note_list", json!({})).await);
+            for (what, v) in [("search", &found), ("dump", &dumped), ("list", &listed)] {
+                let text = v.to_string();
+                assert!(
+                    !text.contains("needle in beta") || own_body.contains("beta"),
+                    "{what}: {text}"
+                );
+                assert!(
+                    !text.contains("needle in alpha") || own_body.contains("alpha"),
+                    "{what}: {text}"
+                );
+            }
+        }
+        // beta cannot see what only alpha has, by any tool
+        let b_list = answer(&call_tool(&app, "token-b", &b, 20, "note_list", json!({})).await);
+        assert!(!b_list.to_string().contains("only-a"), "{b_list}");
+        let b_dump = answer(&call_tool(&app, "token-b", &b, 21, "note_dump", json!({})).await);
+        assert!(!b_dump.to_string().contains("only-a"), "{b_dump}");
+        let b_found = answer(
+            &call_tool(
+                &app,
+                "token-b",
+                &b,
+                22,
+                "note_search",
+                json!({"text": "alpha"}),
+            )
+            .await,
+        );
+        assert!(!b_found.to_string().contains("only-a"), "{b_found}");
+        let (st, _, v) = rpc(
+            &app,
+            "token-b",
+            Some(&b),
+            json!({"jsonrpc": "2.0", "id": 23, "method": "tools/call",
+                   "params": {"name": "note_get", "arguments": {"path": "n/only-a.md"}}}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["result"]["isError"], true, "{v}");
+        let err: Value =
+            serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(err["kind"], "NotFound");
+    }
+
+    /// One MCP session, two tokens: each call is resolved by its own
+    /// request's token, so the session that was opened by alpha's token
+    /// reaches beta when beta's token is presented, and writes as bob.
+    #[tokio::test]
+    async fn within_one_session_two_tokens_resolve_to_two_spaces() {
+        let (app, spaces) = two_spaces().await;
+        let a = open_session(&app, "token-a").await;
+
+        let here = answer(&call_tool(&app, "token-a", &a, 2, "space_current", json!({})).await);
+        let there = answer(&call_tool(&app, "token-b", &a, 3, "space_current", json!({})).await);
+        assert_eq!(here["name"], "alpha");
+        assert_eq!(there["name"], "beta");
+
+        call_tool(
+            &app,
+            "token-b",
+            &a,
+            4,
+            "note_put",
+            json!({"path": "n/cross.md", "body": "from the beta token"}),
+        )
+        .await;
+        let alpha = notes_of(&spaces, "alpha").await;
+        let beta = notes_of(&spaces, "beta").await;
+        assert!(
+            alpha.get("n/cross.md").await.is_err(),
+            "alpha was not touched"
+        );
+        let note = beta.get("n/cross.md").await.unwrap();
+        assert_eq!(
+            (note.body.as_str(), note.updated_by.as_str()),
+            ("from the beta token", "bob")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_per_request_server_refuses_a_call_without_a_resolved_space() {
+        let s = NoteletMcp::new(Binding::PerRequest);
+        // no HTTP request at all, and a request the middleware did not touch
+        let none = || Extensions::default();
+        let untouched = || {
+            let mut ext = Extensions::default();
+            ext.insert(Request::builder().body(()).unwrap().into_parts().0);
+            ext
+        };
+        let makers: [&dyn Fn() -> Extensions; 2] = [&none, &untouched];
+        for make in makers {
+            // a read, a write and the space tool: none falls back to a space
+            assert!(s
+                .note_get(
+                    Parameters(GetParams {
+                        path: "n/a.md".into(),
+                        tail_lines: None,
+                        max_bytes: None,
+                        to_file: None,
+                    }),
+                    make(),
+                )
+                .await
+                .is_err());
+            assert!(s
+                .note_append(
+                    Parameters(AppendParams {
+                        path: "n/a.md".into(),
+                        text: "x".into(),
+                    }),
+                    make(),
+                )
+                .await
+                .is_err());
+            assert!(s.space_current(make()).await.is_err());
+        }
     }
 }
 

@@ -2,8 +2,18 @@
 //!
 //! ```text
 //! <dir>/lock        exclusive `File::try_lock`; whoever holds it may write
-//! <dir>/notes.json  { "hw": <updated_at or null>, "notes": [ <Note>, ... ] }
+//! <dir>/notes.json  { "hw": <updated_at or null>, "space": { "id": <n>, "name": "<name>" },
+//!                     "notes": [ <Note>, ... ] }
 //! ```
+//!
+//! The snapshot records **which space it mirrors** (`space`): the directory is
+//! keyed by the remote's URL and the digest of the token
+//! ([`crate::config::cache_dir`]), but a token's space is the operator's to
+//! change, so the file says whose notes it holds and the cache compares that
+//! with what the remote reports. A snapshot with no `space` was written by a
+//! 0.8 binary (which knew no spaces, and kept its cache in a directory keyed by
+//! the URL alone, so 0.9 does not normally meet one); it is read as "space
+//! unknown", which the cache does not trust (see [`crate::local_cache`]).
 //!
 //! The directory is created 0700 and its files 0600 (on unix; elsewhere the
 //! platform default), because the snapshot holds note bodies. Modes are set
@@ -38,7 +48,20 @@ pub struct Snapshot {
     /// snapshot was taken (`None` before the first listing). Polling resumes
     /// from it.
     pub hw: Option<chrono::DateTime<chrono::Utc>>,
+    /// The space the notes are of, as the remote reported it. `None` for a
+    /// snapshot written before spaces existed (0.8): the notes may be of any
+    /// space, so they are not used.
+    #[serde(default)]
+    pub space: Option<SnapshotSpace>,
     pub notes: Vec<Note>,
+}
+
+/// A space as the snapshot records it. A DTO: the domain types carry no
+/// serde, so the file's shape is this one, mapped by the cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotSpace {
+    pub id: i64,
+    pub name: String,
 }
 
 /// An open cache directory. Dropping it releases the lock.
@@ -118,6 +141,22 @@ impl DiskCache {
         crate::files::write_atomic(&target, &bytes)?;
         private_file(&target)
     }
+
+    /// Delete the snapshot (it is of another space than the remote's). Only
+    /// the lock holder may; a snapshot that is not there is fine. A reader's
+    /// copy stays on disk until the writer replaces it, and is dropped by the
+    /// same comparison when it is next read.
+    pub fn remove(&self) -> io::Result<()> {
+        if !self.writer {
+            return Err(io::Error::other(
+                "this process does not hold the cache lock",
+            ));
+        }
+        match std::fs::remove_file(self.dir.join(SNAPSHOT)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Mode 0600 on unix, whatever the file had; elsewhere nothing.
@@ -188,6 +227,10 @@ mod tests {
     fn snapshot() -> Snapshot {
         Snapshot {
             hw: Some(chrono::Utc::now()),
+            space: Some(SnapshotSpace {
+                id: 7,
+                name: "alpha".into(),
+            }),
             notes: vec![Note {
                 path: NotePath::parse("n/a.md").unwrap(),
                 body: "body".into(),
@@ -212,6 +255,7 @@ mod tests {
         assert!(!second.is_writer(), "the lock is exclusive");
         let read = second.read().unwrap().unwrap();
         assert_eq!(read.hw, snap.hw);
+        assert_eq!(read.space, snap.space);
         assert_eq!(read.notes, snap.notes);
         assert!(second.write(&snap).is_err());
 
@@ -259,6 +303,34 @@ mod tests {
         assert_eq!(mode("lock"), 0o600);
         cache.write(&snapshot()).unwrap();
         assert_eq!(mode("notes.json"), 0o600);
+    }
+
+    /// What a 0.8 binary wrote has no `space`: it reads as "space unknown".
+    #[test]
+    fn a_snapshot_without_a_space_reads_as_unknown() {
+        let tmp = TempDir::new("v08");
+        let cache = DiskCache::open(tmp.0.clone()).unwrap();
+        std::fs::write(
+            tmp.0.join("notes.json"),
+            br#"{"hw":null,"notes":[{"path":"n/a.md","body":"b","version":1,"updated_at":"2026-01-01T00:00:00Z","updated_by":"t"}]}"#,
+        )
+        .unwrap();
+        let read = cache.read().unwrap().unwrap();
+        assert_eq!(read.space, None);
+        assert_eq!(read.notes.len(), 1);
+    }
+
+    #[test]
+    fn only_the_holder_removes_the_snapshot() {
+        let tmp = TempDir::new("rm");
+        let first = DiskCache::open(tmp.0.clone()).unwrap();
+        first.write(&snapshot()).unwrap();
+        let second = DiskCache::open(tmp.0.clone()).unwrap();
+        assert!(second.remove().is_err());
+        assert!(tmp.0.join("notes.json").exists());
+        first.remove().unwrap();
+        assert!(!tmp.0.join("notes.json").exists());
+        first.remove().unwrap(); // nothing there is fine
     }
 
     #[test]

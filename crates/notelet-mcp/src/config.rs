@@ -5,17 +5,50 @@
 //! |---|---|---|
 //! | `NOTELET_DATABASE_URL` (or `DATABASE_URL`) | Postgres connection string | required, unless `NOTELET_REMOTE_URL` is set |
 //! | `NOTELET_REMOTE_URL` | MCP endpoint of another notelet (`http(s)://host/mcp`): `serve` and `stdio` use it as their store instead of Postgres (see [`crate::remote`]) | none |
-//! | `NOTELET_REMOTE_TOKEN` | bearer token presented to the remote; it selects the actor the remote records | none |
+//! | `NOTELET_REMOTE_TOKEN` | bearer token presented to the remote; it selects the actor the remote records **and the space** the remote reaches for this process | none |
 //! | `NOTELET_REMOTE_TOKEN_FILE` | read that token from this file instead (wins over `NOTELET_REMOTE_TOKEN`; trailing newline stripped) | none |
-//! | `NOTELET_LOCAL_CACHE` | `true` switches on the local cache of `stdio` with a remote store (see [`crate::local_cache`]): reads come from a local copy kept current by polling, and the copy is kept on disk under `$XDG_CACHE_HOME/notelet/<key>/` (else `$HOME/.cache`, on macOS `$HOME/Library/Caches`). Read only by `stdio` with `NOTELET_REMOTE_URL`, as a boolean: unset or empty is `false`, anything but `true` or `false` stops that start. No other command reads it | `false` |
-//! | `NOTELET_TOKENS` | credentials, one per client: entries `<actor>:<sha256 hex of the token>` separated by whitespace; a request's token selects the actor written to `updated_by` | none |
+//! | `NOTELET_LOCAL_CACHE` | `true` switches on the local cache of `stdio` with a remote store (see [`crate::local_cache`]): reads come from a local copy kept current by polling, and the copy is kept on disk under `$XDG_CACHE_HOME/notelet/<key>/` (else `$HOME/.cache`, on macOS `$HOME/Library/Caches`), `<key>` made from the remote URL **and the digest of the remote token** ([`cache_dir`]). Read only by `stdio` with `NOTELET_REMOTE_URL`, as a boolean: unset or empty is `false`, anything but `true` or `false` stops that start. No other command reads it | `false` |
+//! | `NOTELET_TOKENS` | credentials, one per client, separated by whitespace. With a **database** store an entry is `<space>/<actor>:<sha256 hex of the token>`: the space the token reaches (`[a-z0-9][a-z0-9-]{0,31}`, it must exist) and the actor written to `updated_by`. With a **remote** store an entry is `<actor>:<sha256 hex>`: the remote decides the space, so a space in an entry stops the start | none |
 //! | `NOTELET_TOKENS_FILE` | read the entries from this file instead (wins over `NOTELET_TOKENS`); same format | none |
-//! | `NOTELET_TOKEN` | one bearer token, written as `NOTELET_ACTOR`; joins the table above | none |
+//! | `NOTELET_TOKEN` | one bearer token, written as `NOTELET_ACTOR`; joins the table above. With a database store it reaches the space `NOTELET_SPACE` names, so it needs that variable | none |
 //! | `NOTELET_TOKEN_FILE` | read that token from this file instead (trailing newline stripped) | none |
+//! | `NOTELET_SPACE` | database store only: the space every call reaches when the process has no per-token spaces, i.e. `stdio`, a loopback `serve` without tokens, and the single `NOTELET_TOKEN`. **Required there**: there is no default space, so an unset variable stops the start. `stdio` always needs it, whatever `NOTELET_TOKENS` holds (it has no credential, so the entries are not used). A `serve` that has entries in `NOTELET_TOKENS` and no single `NOTELET_TOKEN` refuses it (each entry names its space, so nothing would use it). With a remote store setting it stops the start: the remote decides the space | none |
 //! | `NOTELET_BIND` | `host:port` for `serve` | `127.0.0.1:8490` |
 //! | `NOTELET_ACTOR` | (same name rule as actors, checked at startup) `updated_by` for `NOTELET_TOKEN`, and for writes with no credential (`stdio`, `import`, a loopback `serve` without tokens) | `mcp` |
-//! | `NOTELET_FILE_ROOT` | an existing directory (checked by `serve` and `stdio` only) that `to_file` / `from_file` / `note_restore` names are relative to; setting it switches on local mode for `stdio`, and for a loopback `serve` that has a token (see [`crate::files`] and [`crate::server`]). It should be outside any repository checkout, since note bodies are private | none: no file access |
+//! | `NOTELET_FILE_ROOT` | an existing directory (checked by `serve` and `stdio` only) that `to_file` / `from_file` / `note_restore` names are relative to; setting it switches on local mode for `stdio`, and for a loopback `serve` that has a token (see [`crate::files`] and [`crate::server`]). It should be outside any repository checkout, since note bodies are private. Files under it do not record their space: **one root per client registration** | none: no file access |
 //! | `RUST_LOG` | log filter, read in `main` (`rmcp` is held at `info`, `sqlx` at `warn`, unless named) | `info` |
+//!
+//! # The store decides what a token may carry
+//!
+//! The store is one of two [`Backend`]s, and the type of each carries what the
+//! space can be:
+//!
+//! - **`Backend::Database`**: a database has spaces, so every way in must name
+//!   one, and there is no default. A token entry is `<space>/<actor>:<sha256>`;
+//!   an entry with no space stops the start. `NOTELET_SPACE` names the space of
+//!   a start without per-token spaces. [`Backend::serve_plan`] turns what was
+//!   set into a [`ServePlan`], or refuses: no tokens and no `NOTELET_SPACE`,
+//!   `NOTELET_TOKEN` without `NOTELET_SPACE`, or entries together with a
+//!   `NOTELET_SPACE` that nothing would use. Names are parsed here, once, by
+//!   [`notelet_core::SpaceName::parse`]; whether a space *exists* is decided
+//!   later, after the database is connected and migrated, by opening it
+//!   ([`crate::auth::Resolver::open`], [`crate::auth::Bound::open`]), because
+//!   the space `default` is made by the migration. So the start-up order is:
+//!   check the format of the table and `NOTELET_SPACE`, connect, migrate,
+//!   resolve the names. A name that does not exist stops the start and creates
+//!   nothing.
+//! - **`Backend::Remote`**: another notelet behind this process. It decides
+//!   the space by the token this process presents to it, so a local entry
+//!   cannot choose one: an entry is `<actor>:<sha256>`, and an entry with a
+//!   space, or a `NOTELET_SPACE`, stops the start (the process could not keep
+//!   such a promise). Which space it is, is learned when the process
+//!   connects ([`crate::remote`]).
+//!
+//! `migrate`, `import`, `export` and `space` need the database and fail with
+//! an error naming the variable to unset when the store is remote; `import`
+//! and `export` take the space as `--space`, not from the environment.
+//!
+//! # Tokens
 //!
 //! The token table is the union of `NOTELET_TOKENS[_FILE]` and the single
 //! `NOTELET_TOKEN[_FILE]`. Lines starting with `#` are comments in the
@@ -24,19 +57,19 @@
 //! must match `[A-Za-z0-9._-]{1,64}`, the digest is exactly 64 hex digits)
 //! and on a digest listed twice, since one token cannot be two identities;
 //! the same actor on several entries is fine and is how a token is rotated
-//! (see [`crate::auth`]). `notelet-mcp token <actor>` makes a token and its
-//! entry line.
+//! (see [`crate::auth`]). An error names the entry's position and the rule
+//! it broke, never its text. `notelet-mcp token <actor>` makes a token and
+//! the actor half of its entry line; prefix it with `<space>/` for a database.
 //!
-//! The store is one of two [`Backend`]s. With `NOTELET_REMOTE_URL` set there
-//! is no database: startup fails if a database URL is set as well (two
-//! stores is a mistake, not a preference), and only `serve` and `stdio`
-//! run; `migrate`, `import` and `export` need the database and fail with an
-//! error naming the variable to unset. A global `DATABASE_URL` counts as a
+//! With `NOTELET_REMOTE_URL` set there is no database: startup fails if a
+//! database URL is set as well (two stores is a mistake, not a preference),
+//! and only `serve` and `stdio` run. A global `DATABASE_URL` counts as a
 //! database URL, so it makes a remote start refuse; `NOTELET_DATABASE_URL=`
-//! set to empty takes precedence over it and masks it (empty is unset).
-//! The remote token variables are read only when `NOTELET_REMOTE_URL` is set. `NOTELET_REMOTE_TOKEN[_FILE]` is
-//! separate from `NOTELET_TOKEN[_FILE]`: the first is the credential this
-//! process presents upstream, the second is one it accepts from its clients.
+//! set to empty takes precedence over it and masks it (empty is unset). The
+//! remote token variables are read only when `NOTELET_REMOTE_URL` is set.
+//! `NOTELET_REMOTE_TOKEN[_FILE]` is separate from `NOTELET_TOKEN[_FILE]`: the
+//! first is the credential this process presents upstream, the second is one
+//! it accepts from its clients.
 //!
 //! A non-loopback bind with an empty table is refused at startup: a hosted
 //! instance must never be reachable without `Authorization: Bearer`.
@@ -45,17 +78,59 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::Context;
+use notelet_core::SpaceName;
 use sha2::{Digest, Sha256};
 
-use crate::auth::{digest, valid_actor, Actor, TokenTable, TOKEN_PREFIX};
+use crate::auth::{
+    digest, valid_actor, Actor, Grant, GrantedBy, TokenDigest, TokenTable, TOKEN_PREFIX,
+};
 
-/// Where the notes live.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A database connection string. It is secret, so it never shows in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DatabaseUrl(String);
+
+impl DatabaseUrl {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// A URL from a test's environment (the one place a test makes one).
+    #[cfg(test)]
+    pub fn for_test(url: &str) -> Self {
+        Self(url.to_string())
+    }
+}
+
+impl std::fmt::Debug for DatabaseUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DatabaseUrl(<set>)")
+    }
+}
+
+/// Where the notes live, and with it what the space of a call can be.
+#[derive(Debug, Clone)]
 pub enum Backend {
-    /// Postgres at this connection string.
-    Database(String),
-    /// Another notelet, reached over MCP.
-    Remote(RemoteConfig),
+    /// Postgres. Every way in must name a space (see the module doc).
+    Database(DatabaseConfig),
+    /// Another notelet, reached over MCP. It decides the space; nothing here
+    /// can name one.
+    Remote {
+        remote: RemoteConfig,
+        /// The tokens this process accepts from its clients: `<actor>:<sha256>`.
+        clients: TokenTable<Actor>,
+    },
+}
+
+/// A Postgres store and the space decisions that go with it.
+#[derive(Debug, Clone)]
+pub struct DatabaseConfig {
+    url: DatabaseUrl,
+    /// `NOTELET_TOKENS[_FILE]`: each token reaches the space its entry names.
+    entries: TokenTable<Grant>,
+    /// `NOTELET_TOKEN[_FILE]` and the actor it writes as; it reaches `space`.
+    single: Option<(TokenDigest, Actor)>,
+    /// `NOTELET_SPACE`, parsed.
+    space: Option<SpaceName>,
 }
 
 /// The remote notelet of [`Backend::Remote`].
@@ -90,7 +165,13 @@ impl RemoteConfig {
             None => false,
         };
         self.cache_dir = if self.cache {
-            cache_dir(&self.url, xdg_cache_home, home, macos)
+            cache_dir(
+                &self.url,
+                self.token.as_deref(),
+                xdg_cache_home,
+                home,
+                macos,
+            )
         } else {
             None
         };
@@ -109,6 +190,38 @@ impl std::fmt::Debug for RemoteConfig {
     }
 }
 
+/// Which command is starting the store. They differ in where the space of a
+/// call comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// `serve`: tokens (if any) decide the space of each call.
+    Serve,
+    /// `stdio`: one local client, no credential, one space.
+    Stdio,
+}
+
+/// What `serve` / `stdio` runs, decided from the configuration alone, before
+/// anything is connected. Each variant is a start that is allowed; every
+/// other combination is an error of [`Backend::serve_plan`].
+#[derive(Debug)]
+pub enum ServePlan {
+    /// A database, every call in one space: `stdio`, or a loopback `serve`
+    /// without tokens.
+    DatabaseFixed { url: DatabaseUrl, space: SpaceName },
+    /// A database, each token in the space its entry names.
+    DatabaseTokens {
+        url: DatabaseUrl,
+        tokens: TokenTable<Grant>,
+    },
+    /// Another notelet: its space is learned on connect. `tokens` are this
+    /// process's own clients (empty on a loopback `serve` without tokens, and
+    /// not used by `stdio`).
+    Remote {
+        remote: RemoteConfig,
+        tokens: TokenTable<Actor>,
+    },
+}
+
 impl Backend {
     /// Switch the local cache on for a remote backend when
     /// `NOTELET_LOCAL_CACHE` says so, and resolve its directory. Only
@@ -117,9 +230,9 @@ impl Backend {
     /// other value must be `true` or `false` (the value is not echoed). With
     /// a database backend the variable is not read at all.
     pub fn read_local_cache_env(&mut self) -> anyhow::Result<()> {
-        if let Self::Remote(r) = self {
+        if let Self::Remote { remote, .. } = self {
             let switch = std::env::var("NOTELET_LOCAL_CACHE").ok();
-            r.set_local_cache(
+            remote.set_local_cache(
                 switch.as_deref(),
                 std::env::var("XDG_CACHE_HOME").ok().as_deref(),
                 std::env::var("HOME").ok().as_deref(),
@@ -130,28 +243,116 @@ impl Backend {
     }
 
     /// The connection string, for the commands that need the database
-    /// (`migrate`, `import`, `export`). `command` names the caller in the
-    /// error when the backend is remote.
+    /// (`migrate`, `import`, `export`, `space`). `command` names the caller
+    /// in the error when the backend is remote.
     pub fn database_url(&self, command: &str) -> anyhow::Result<&str> {
         match self {
-            Self::Database(url) => Ok(url),
-            Self::Remote(_) => anyhow::bail!(
+            Self::Database(db) => Ok(db.url.as_str()),
+            Self::Remote { .. } => anyhow::bail!(
                 "`{command}` needs the database, but NOTELET_REMOTE_URL is set \
                  (unset it and set NOTELET_DATABASE_URL; only `serve` and `stdio` \
                  can use a remote)"
             ),
         }
     }
+
+    /// Whether any token is configured (so `serve` must authenticate).
+    pub fn has_tokens(&self) -> bool {
+        match self {
+            Self::Database(db) => !db.entries.is_empty() || db.single.is_some(),
+            Self::Remote { clients, .. } => !clients.is_empty(),
+        }
+    }
+
+    /// What `serve` or `stdio` runs, or why it must not start. Pure: no
+    /// connection is made and no space is looked up.
+    ///
+    /// - A database without per-token spaces needs `NOTELET_SPACE`: `stdio`
+    ///   always (it has no credential), `serve` when no token is configured.
+    /// - A database `serve` with tokens takes each entry's space; the single
+    ///   `NOTELET_TOKEN` takes `NOTELET_SPACE` and so needs it.
+    /// - `NOTELET_SPACE` next to entries and no single token would be
+    ///   ignored, which is a setting that looks like a default and is not one:
+    ///   refused.
+    /// - A remote needs nothing: its space is the remote's. (`NOTELET_SPACE`
+    ///   and a space in an entry were refused when the environment was read.)
+    pub fn serve_plan(self, mode: Mode) -> anyhow::Result<ServePlan> {
+        match self {
+            Self::Remote { remote, clients } => Ok(ServePlan::Remote {
+                remote,
+                tokens: clients,
+            }),
+            Self::Database(db) => db.serve_plan(mode),
+        }
+    }
 }
 
-/// The directory of the cache of `remote_url`: `<base>/notelet/<key>` with
-/// `<key>` the first 16 hex digits of the sha256 of the URL, so the host
-/// name never appears in a path. `<base>` is `xdg_cache_home` when it is an
-/// absolute path, else `<home>/Library/Caches` on macOS or `<home>/.cache`;
-/// `None` when neither is available. It is a pure function of its arguments:
-/// the caller reads the environment.
+impl DatabaseConfig {
+    fn serve_plan(self, mode: Mode) -> anyhow::Result<ServePlan> {
+        let Self {
+            url,
+            mut entries,
+            single,
+            space,
+        } = self;
+        let tokenless = entries.is_empty() && single.is_none();
+        if mode == Mode::Stdio || tokenless {
+            let space = space.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "NOTELET_SPACE is required with a database when the start has no \
+                     per-token spaces (`stdio`, and `serve` without tokens): it names the \
+                     space every call reaches, and there is no default space"
+                )
+            })?;
+            return Ok(ServePlan::DatabaseFixed { url, space });
+        }
+        match (single, space) {
+            (Some((digest, actor)), Some(space)) => {
+                anyhow::ensure!(
+                    entries.insert(
+                        digest,
+                        Grant {
+                            space,
+                            actor,
+                            by: GrantedBy::SpaceSetting
+                        }
+                    ),
+                    "NOTELET_TOKEN is also listed in NOTELET_TOKENS (one token, two entries)"
+                );
+            }
+            (Some(_), None) => anyhow::bail!(
+                "NOTELET_TOKEN needs NOTELET_SPACE: with a database each token reaches the \
+                 space it is listed for, and the single token has no entry (or list it in \
+                 NOTELET_TOKENS as <space>/<actor>:<sha256 hex>)"
+            ),
+            (None, Some(_)) => anyhow::bail!(
+                "NOTELET_SPACE is set, but every entry of NOTELET_TOKENS names its own space \
+                 and nothing would use it: unset it"
+            ),
+            (None, None) => {}
+        }
+        Ok(ServePlan::DatabaseTokens {
+            url,
+            tokens: entries,
+        })
+    }
+}
+
+/// The directory of the cache of `remote_url` as presented with `token`:
+/// `<base>/notelet/<key>` with `<key>` the first 16 hex digits of the sha256
+/// of the URL and the sha256 of the token (nothing for a remote without
+/// one), so the host name never appears in a path and **the same URL with
+/// another token is another directory**. A token reaches one space, so the
+/// directory is the cache of one space; moving a client to another space by
+/// giving it another token therefore starts from an empty cache, and a token
+/// that is *kept* while the operator re-lists it for another space is caught
+/// by the snapshot's space id (see [`crate::local_cache`]). `<base>` is
+/// `xdg_cache_home` when it is an absolute path, else `<home>/Library/Caches`
+/// on macOS or `<home>/.cache`; `None` when neither is available. It is a
+/// pure function of its arguments: the caller reads the environment.
 pub fn cache_dir(
     remote_url: &str,
+    token: Option<&str>,
     xdg_cache_home: Option<&str>,
     home: Option<&str>,
     macos: bool,
@@ -168,7 +369,13 @@ pub fn cache_dir(
             }
         }
     };
-    let key: String = Sha256::digest(remote_url.as_bytes())
+    let mut keyed = Sha256::new();
+    keyed.update(Sha256::digest(remote_url.as_bytes()));
+    if let Some(token) = token {
+        keyed.update(digest(token));
+    }
+    let key: String = keyed
+        .finalize()
         .iter()
         .take(8)
         .map(|b| format!("{b:02x}"))
@@ -176,31 +383,92 @@ pub fn cache_dir(
     Some(base.join("notelet").join(key))
 }
 
-/// Choose the backend from the raw values. Empty strings count as unset.
-fn resolve_backend(
+/// The raw values of the environment, before any decision. Reading them is
+/// [`Config::from_env`]; deciding is [`resolve_backend`], which is pure.
+#[derive(Default)]
+struct Raw {
     database_url: Option<String>,
     remote_url: Option<String>,
     remote_token: Option<String>,
-) -> anyhow::Result<Backend> {
-    let database_url = database_url.filter(|v| !v.is_empty());
-    let remote_url = remote_url.filter(|v| !v.is_empty());
+    /// `NOTELET_TOKENS[_FILE]`: the variable that named the text, and the text.
+    entries: Option<(&'static str, String)>,
+    single_token: Option<String>,
+    space: Option<String>,
+    /// `NOTELET_ACTOR`, already validated.
+    actor: String,
+}
+
+/// Choose the backend from the raw values. Empty strings count as unset.
+fn resolve_backend(raw: Raw) -> anyhow::Result<Backend> {
+    let database_url = raw.database_url.filter(|v| !v.is_empty());
+    let remote_url = raw.remote_url.filter(|v| !v.is_empty());
+    let space = raw.space.filter(|v| !v.is_empty());
+    let single = raw.single_token.filter(|t| !t.is_empty());
     match (database_url, remote_url) {
         (Some(_), Some(_)) => anyhow::bail!(
             "NOTELET_REMOTE_URL and NOTELET_DATABASE_URL (or DATABASE_URL) are both set: \
              choose one store"
         ),
-        (Some(url), None) => Ok(Backend::Database(url)),
+        (Some(url), None) => {
+            let space = space
+                .map(|s| {
+                    SpaceName::parse(&s).map_err(|_| {
+                        anyhow::anyhow!("NOTELET_SPACE must match [a-z0-9][a-z0-9-]{{0,31}}")
+                    })
+                })
+                .transpose()?;
+            let mut entries = TokenTable::default();
+            if let Some((source, text)) = &raw.entries {
+                parse_database_entries(text, source, &mut entries)?;
+            }
+            let single = match single {
+                Some(token) => {
+                    let d = digest(&token);
+                    anyhow::ensure!(
+                        !entries.contains(&d),
+                        "NOTELET_TOKEN is also listed in NOTELET_TOKENS (one token, two entries)"
+                    );
+                    Some((d, Actor::new(&raw.actor)))
+                }
+                None => None,
+            };
+            Ok(Backend::Database(DatabaseConfig {
+                url: DatabaseUrl(url),
+                entries,
+                single,
+                space,
+            }))
+        }
         (None, Some(url)) => {
             anyhow::ensure!(
                 url.starts_with("http://") || url.starts_with("https://"),
                 "NOTELET_REMOTE_URL must start with http:// or https://"
             );
-            Ok(Backend::Remote(RemoteConfig {
-                url,
-                token: remote_token.filter(|t| !t.is_empty()),
-                cache: false,
-                cache_dir: None,
-            }))
+            anyhow::ensure!(
+                space.is_none(),
+                "NOTELET_SPACE is set, but NOTELET_REMOTE_URL is too: the remote notelet \
+                 decides the space by the token this process presents to it, so a local \
+                 setting could not be kept (unset NOTELET_SPACE)"
+            );
+            let mut clients = TokenTable::default();
+            if let Some((source, text)) = &raw.entries {
+                parse_remote_entries(text, source, &mut clients)?;
+            }
+            if let Some(token) = single {
+                anyhow::ensure!(
+                    clients.insert(digest(&token), Actor::new(&raw.actor)),
+                    "NOTELET_TOKEN is also listed in NOTELET_TOKENS (one token, two entries)"
+                );
+            }
+            Ok(Backend::Remote {
+                remote: RemoteConfig {
+                    url,
+                    token: raw.remote_token.filter(|t| !t.is_empty()),
+                    cache: false,
+                    cache_dir: None,
+                },
+                clients,
+            })
         }
         (None, None) => anyhow::bail!(
             "NOTELET_DATABASE_URL (or DATABASE_URL) is required \
@@ -222,11 +490,9 @@ fn token_from_env(file_var: &str, var: &str) -> anyhow::Result<Option<String>> {
     .filter(|t| !t.is_empty()))
 }
 
-/// Resolved configuration.
+/// Resolved configuration that does not depend on the store.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Credential -> actor. Empty means no authentication (loopback only).
-    pub tokens: TokenTable,
     pub bind: SocketAddr,
     /// The actor for writes that carry no credential: `stdio`, `import`, a
     /// tokenless loopback `serve`; also the actor of `NOTELET_TOKEN`.
@@ -254,9 +520,13 @@ impl Config {
     pub const DEFAULT_BIND: &'static str = "127.0.0.1:8490";
 
     /// Read the environment. Fails on neither a database URL nor a remote
-    /// URL, on both, a malformed bind address, an unreadable token file, a
-    /// malformed or duplicated token entry, or an exposed bind without any
-    /// token.
+    /// URL, on both, a malformed bind address or `NOTELET_SPACE`, an
+    /// unreadable token file, a malformed or duplicated token entry (for a
+    /// database an entry without a space, for a remote an entry with one), a
+    /// `NOTELET_SPACE` next to a remote, or an exposed bind without any
+    /// token. Whether a *start* has the space it needs is
+    /// [`Backend::serve_plan`], and whether a space exists is decided later,
+    /// against the connected database.
     pub fn from_env() -> anyhow::Result<(Self, Backend)> {
         let database_url = std::env::var("NOTELET_DATABASE_URL")
             .or_else(|_| std::env::var("DATABASE_URL"))
@@ -271,12 +541,8 @@ impl Config {
         } else {
             None
         };
-        let backend = resolve_backend(database_url, remote_url, remote_token)?;
-
         let actor = fallback_actor(std::env::var("NOTELET_ACTOR").ok())?;
-
-        let mut tokens = TokenTable::default();
-        let list = match std::env::var("NOTELET_TOKENS_FILE") {
+        let entries = match std::env::var("NOTELET_TOKENS_FILE") {
             Ok(path) if !path.is_empty() => Some((
                 "NOTELET_TOKENS_FILE",
                 std::fs::read_to_string(&path)
@@ -286,14 +552,15 @@ impl Config {
                 .ok()
                 .map(|v| ("NOTELET_TOKENS", v)),
         };
-        if let Some((source, text)) = list {
-            parse_entries(&text, source, &mut tokens)?;
-        }
-
-        let single = token_from_env("NOTELET_TOKEN_FILE", "NOTELET_TOKEN")?;
-        if let Some(token) = single {
-            add_single_token(&mut tokens, &token, &actor)?;
-        }
+        let backend = resolve_backend(Raw {
+            database_url,
+            remote_url,
+            remote_token,
+            entries,
+            single_token: token_from_env("NOTELET_TOKEN_FILE", "NOTELET_TOKEN")?,
+            space: std::env::var("NOTELET_SPACE").ok(),
+            actor: actor.clone(),
+        })?;
 
         let file_root = resolve_file_root(std::env::var("NOTELET_FILE_ROOT").ok());
 
@@ -302,7 +569,7 @@ impl Config {
             .parse()
             .with_context(|| format!("NOTELET_BIND {bind_raw:?} is not host:port"))?;
 
-        if !bind.ip().is_loopback() && tokens.is_empty() {
+        if !bind.ip().is_loopback() && !backend.has_tokens() {
             anyhow::bail!(
                 "refusing to bind non-loopback address {bind} without a token \
                  (set NOTELET_TOKENS, NOTELET_TOKENS_FILE or NOTELET_TOKEN, \
@@ -312,7 +579,6 @@ impl Config {
 
         Ok((
             Self {
-                tokens,
                 bind,
                 actor,
                 file_root,
@@ -325,7 +591,7 @@ impl Config {
 /// `NOTELET_FILE_ROOT`: unset or empty is no file access. Whether the
 /// directory exists is checked by [`Config::check_file_root`], which only
 /// `serve` and `stdio` call, so a stale value does not stop `migrate`,
-/// `import` or `export`.
+/// `import`, `export` or `space`.
 fn resolve_file_root(raw: Option<String>) -> Option<PathBuf> {
     raw.filter(|r| !r.is_empty()).map(PathBuf::from)
 }
@@ -343,40 +609,96 @@ fn fallback_actor(raw: Option<String>) -> anyhow::Result<String> {
     Ok(actor)
 }
 
-/// The single `NOTELET_TOKEN` as one table entry, written as `actor`.
-fn add_single_token(table: &mut TokenTable, token: &str, actor: &str) -> anyhow::Result<()> {
-    if !table.insert(digest(token), Actor::new(actor)) {
-        anyhow::bail!("NOTELET_TOKEN is also listed in NOTELET_TOKENS (one token, two entries)");
+/// The entries of a token list: whitespace-separated, a line whose first
+/// non-blank character is `#` is a comment, a leading BOM is ignored.
+fn entry_texts(text: &str) -> impl Iterator<Item = &str> {
+    text.strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .flat_map(str::split_whitespace)
+}
+
+/// One entry split into `head` (`<space>/<actor>` or `<actor>`) and its
+/// digest. `source` and `n` (from 1) name the entry in errors, which give the
+/// rule it broke and never its text. `shape` is the expected form.
+fn split_entry<'a>(
+    entry: &'a str,
+    source: &str,
+    n: usize,
+    shape: &str,
+) -> anyhow::Result<(&'a str, TokenDigest)> {
+    let (head, hex) = entry
+        .split_once(':')
+        .with_context(|| format!("{source} entry {n}: expected {shape}"))?;
+    if hex.starts_with(TOKEN_PREFIX) {
+        anyhow::bail!(
+            "{source} entry {n}: this is a token, put its sha256 here (see `notelet-mcp token`)"
+        );
+    }
+    let digest = parse_digest(hex)
+        .with_context(|| format!("{source} entry {n}: digest must be 64 hex digits"))?;
+    Ok((head, digest))
+}
+
+fn checked_actor(actor: &str, source: &str, n: usize) -> anyhow::Result<Actor> {
+    if !valid_actor(actor) {
+        anyhow::bail!("{source} entry {n}: actor must match [A-Za-z0-9._-]{{1,64}}");
+    }
+    Ok(Actor::new(actor))
+}
+
+/// Parse whitespace-separated `<space>/<actor>:<sha256 hex>` entries of a
+/// **database** store into `table`. An entry with no space is an error: a
+/// database has spaces, and a token that names none would reach whichever one
+/// the process fell back to.
+fn parse_database_entries(
+    text: &str,
+    source: &'static str,
+    table: &mut TokenTable<Grant>,
+) -> anyhow::Result<()> {
+    const SHAPE: &str = "<space>/<actor>:<sha256 hex>";
+    for (i, entry) in entry_texts(text).enumerate() {
+        let n = i + 1;
+        let (head, digest) = split_entry(entry, source, n, SHAPE)?;
+        let Some((space, actor)) = head.split_once('/') else {
+            anyhow::bail!(
+                "{source} entry {n}: expected {SHAPE}: a database store needs the space \
+                 each token reaches (0.8 entries, `<actor>:<sha256>`, carry none)"
+            );
+        };
+        let space = SpaceName::parse(space).map_err(|_| {
+            anyhow::anyhow!("{source} entry {n}: space must match [a-z0-9][a-z0-9-]{{0,31}}")
+        })?;
+        let actor = checked_actor(actor, source, n)?;
+        let by = GrantedBy::Entry { source, n };
+        if !table.insert(digest, Grant { space, actor, by }) {
+            anyhow::bail!("{source} entry {n}: digest already listed");
+        }
     }
     Ok(())
 }
 
-/// Parse whitespace-separated `<actor>:<sha256 hex>` entries into `table`.
-/// A line whose first non-blank character is `#` is a comment. `source`
-/// names the variable in error messages, which give the entry's position
-/// (from 1) and the rule it broke, never its text.
-fn parse_entries(text: &str, source: &str, table: &mut TokenTable) -> anyhow::Result<()> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let entries = text
-        .lines()
-        .filter(|l| !l.trim_start().starts_with('#'))
-        .flat_map(str::split_whitespace);
-    for (i, entry) in entries.enumerate() {
+/// Parse whitespace-separated `<actor>:<sha256 hex>` entries of a **remote**
+/// store into `table`. A space in an entry is an error: the remote decides
+/// the space, and this process cannot keep a promise it did not make.
+fn parse_remote_entries(
+    text: &str,
+    source: &str,
+    table: &mut TokenTable<Actor>,
+) -> anyhow::Result<()> {
+    const SHAPE: &str = "<actor>:<sha256 hex>";
+    for (i, entry) in entry_texts(text).enumerate() {
         let n = i + 1;
-        let (actor, hex) = entry
-            .split_once(':')
-            .with_context(|| format!("{source} entry {n}: expected <actor>:<sha256 hex>"))?;
-        if !valid_actor(actor) {
-            anyhow::bail!("{source} entry {n}: actor must match [A-Za-z0-9._-]{{1,64}}");
-        }
-        if hex.starts_with(TOKEN_PREFIX) {
+        let (head, digest) = split_entry(entry, source, n, SHAPE)?;
+        if head.contains('/') {
             anyhow::bail!(
-                "{source} entry {n}: this is a token, put its sha256 here (see `notelet-mcp token`)"
+                "{source} entry {n}: expected {SHAPE}: with a remote store the remote \
+                 decides the space, so an entry cannot name one"
             );
         }
-        let digest = parse_digest(hex)
-            .with_context(|| format!("{source} entry {n}: digest must be 64 hex digits"))?;
-        if !table.insert(digest, Actor::new(actor)) {
+        let actor = checked_actor(head, source, n)?;
+        if !table.insert(digest, actor) {
             anyhow::bail!("{source} entry {n}: digest already listed");
         }
     }
@@ -397,6 +719,32 @@ fn parse_digest(hex: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// Plans for the tests of other modules, built through the same functions the
+/// binary uses.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// The plan of a database `serve` with these token entries (the text of
+    /// `NOTELET_TOKENS`), single `NOTELET_TOKEN` and `NOTELET_SPACE`.
+    pub fn database_plan(
+        entries: Option<&str>,
+        single: Option<&str>,
+        space: Option<&str>,
+    ) -> ServePlan {
+        resolve_backend(Raw {
+            database_url: Some("pg://throwaway".into()),
+            entries: entries.map(|t| ("NOTELET_TOKENS", t.to_string())),
+            single_token: single.map(str::to_string),
+            space: space.map(str::to_string),
+            actor: "mcp".into(),
+            ..Raw::default()
+        })
+        .and_then(|b| b.serve_plan(Mode::Serve))
+        .expect("a start that is allowed")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,53 +753,305 @@ mod tests {
         digest(token).iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    fn parse(text: &str) -> anyhow::Result<TokenTable> {
+    fn name(s: &str) -> SpaceName {
+        SpaceName::parse(s).unwrap()
+    }
+
+    fn some(s: &str) -> Option<String> {
+        Some(s.to_string())
+    }
+
+    fn db_table(text: &str) -> anyhow::Result<TokenTable<Grant>> {
         let mut t = TokenTable::default();
-        parse_entries(text, "T", &mut t)?;
+        parse_database_entries(text, "T", &mut t)?;
         Ok(t)
     }
 
+    fn remote_table(text: &str) -> anyhow::Result<TokenTable<Actor>> {
+        let mut t = TokenTable::default();
+        parse_remote_entries(text, "T", &mut t)?;
+        Ok(t)
+    }
+
+    /// Raw values of a database start with these token entries.
+    fn db_raw(entries: Option<&str>, single: Option<&str>, space: Option<&str>) -> Raw {
+        Raw {
+            database_url: some("pg://x"),
+            entries: entries.map(|t| ("NOTELET_TOKENS", t.to_string())),
+            single_token: single.map(str::to_string),
+            space: space.map(str::to_string),
+            actor: "mcp".into(),
+            ..Raw::default()
+        }
+    }
+
+    /// Raw values of a remote start.
+    fn remote_raw(entries: Option<&str>, space: Option<&str>) -> Raw {
+        Raw {
+            remote_url: some("http://h/mcp"),
+            entries: entries.map(|t| ("NOTELET_TOKENS", t.to_string())),
+            space: space.map(str::to_string),
+            actor: "mcp".into(),
+            ..Raw::default()
+        }
+    }
+
     #[test]
-    fn entries_split_on_any_whitespace_and_skip_comments() {
+    fn database_entries_carry_a_space_and_skip_comments() {
         let text = format!(
-            "# clients\nalice:{}  bob:{}\n\n   # indented comment\ncarol:{}\n",
+            "# clients\nalpha/alice:{}  beta/bob:{}\n\n   # indented comment\nalpha/carol:{}\n",
             hex_of("a"),
             hex_of("b").to_uppercase(),
             hex_of("c")
         );
-        let t = parse(&text).unwrap();
+        let t = db_table(&text).unwrap();
         assert_eq!(t.len(), 3);
-        assert_eq!(t.lookup("a").unwrap().as_str(), "alice");
-        assert_eq!(t.lookup("b").unwrap().as_str(), "bob");
-        assert_eq!(t.lookup("c").unwrap().as_str(), "carol");
+        let g = t.lookup("a").unwrap();
+        assert_eq!((g.space.as_str(), g.actor.as_str()), ("alpha", "alice"));
+        let g = t.lookup("b").unwrap();
+        assert_eq!((g.space.as_str(), g.actor.as_str()), ("beta", "bob"));
+        let g = t.lookup("c").unwrap();
+        assert_eq!((g.space.as_str(), g.actor.as_str()), ("alpha", "carol"));
+        // each grant knows which entry it came from (counting from 1)
+        assert_eq!(
+            t.lookup("a").unwrap().by,
+            GrantedBy::Entry { source: "T", n: 1 }
+        );
+        assert_eq!(g.by, GrantedBy::Entry { source: "T", n: 3 });
         assert!(t.lookup("d").is_none());
-        assert!(parse("").unwrap().is_empty());
-        assert!(parse("# only a comment\n").unwrap().is_empty());
+        assert!(db_table("").unwrap().is_empty());
+        assert!(db_table("# only a comment\n").unwrap().is_empty());
     }
 
     #[test]
     fn one_actor_on_several_entries_is_rotation() {
-        let t = parse(&format!("alice:{} alice:{}", hex_of("old"), hex_of("new"))).unwrap();
-        assert_eq!(t.lookup("old").unwrap().as_str(), "alice");
-        assert_eq!(t.lookup("new").unwrap().as_str(), "alice");
+        let t = db_table(&format!(
+            "alpha/alice:{} alpha/alice:{}",
+            hex_of("old"),
+            hex_of("new")
+        ))
+        .unwrap();
+        assert_eq!(t.lookup("old").unwrap().actor.as_str(), "alice");
+        assert_eq!(t.lookup("new").unwrap().actor.as_str(), "alice");
     }
 
     #[test]
-    fn malformed_entries_name_their_position() {
+    fn malformed_database_entries_name_their_position() {
         let good = hex_of("a");
         for (text, pos) in [
             ("nocolon".to_string(), 1),
-            (format!("alice:{good} bad actor:{good}"), 2),
-            (format!("alice:{good} b@d:{good}"), 2),
+            (format!("alpha/alice:{good} alpha/bad actor:{good}"), 2),
+            (format!("alpha/alice:{good} alpha/b@d:{good}"), 2),
+            (format!("alpha/:{good}"), 1),
             (format!(":{good}"), 1),
-            ("alice:abcd".to_string(), 1),
-            (format!("alice:{}zz", &good[..62]), 1),
-            (format!("{}:{good}", "a".repeat(65)), 1),
+            ("alpha/alice:abcd".to_string(), 1),
+            (format!("alpha/alice:{}zz", &good[..62]), 1),
+            (format!("alpha/{}:{good}", "a".repeat(65)), 1),
+            // a space that is not a space name
+            (format!("Alpha/alice:{good}"), 1),
+            (format!("-alpha/alice:{good}"), 1),
+            (format!("/alice:{good}"), 1),
+            (format!("{}/alice:{good}", "a".repeat(33)), 1),
+            // a second slash is not part of an actor
+            (format!("alpha/a/b:{good}"), 1),
         ] {
-            let err = parse(&text).unwrap_err().to_string();
+            let err = db_table(&text).unwrap_err().to_string();
             assert!(err.contains(&format!("entry {pos}")), "{text}: {err}");
             assert!(!err.contains(&good), "digest echoed: {err}");
         }
+    }
+
+    #[test]
+    fn a_database_entry_without_a_space_stops_the_start() {
+        let good = hex_of("a");
+        // the 0.8 shape, in the table and as the whole configuration
+        let err = db_table(&format!("alice:{good}")).unwrap_err().to_string();
+        assert!(
+            err.contains("entry 1") && err.contains("needs the space"),
+            "{err}"
+        );
+        let err = resolve_backend(db_raw(Some(&format!("alice:{good}")), None, Some("alpha")))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("needs the space"), "{err}");
+        assert!(!err.contains(&good));
+    }
+
+    #[test]
+    fn a_remote_entry_with_a_space_stops_the_start() {
+        let good = hex_of("a");
+        let err = remote_table(&format!("alpha/alice:{good}"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("entry 1") && err.contains("remote decides the space"),
+            "{err}"
+        );
+        let err = resolve_backend(remote_raw(Some(&format!("alpha/alice:{good}")), None))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("remote decides the space"), "{err}");
+        // and the plain shape is the one that works
+        let t = remote_table(&format!("alice:{good} bob:{}", hex_of("b"))).unwrap();
+        assert_eq!(t.lookup("a").unwrap().as_str(), "alice");
+        assert_eq!(t.len(), 2);
+    }
+
+    #[test]
+    fn a_remote_with_a_space_setting_stops_the_start() {
+        let err = resolve_backend(remote_raw(None, Some("alpha")))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("NOTELET_SPACE") && err.contains("remote"),
+            "{err}"
+        );
+        // empty is unset, as everywhere
+        assert!(resolve_backend(remote_raw(None, Some(""))).is_ok());
+    }
+
+    #[test]
+    fn the_space_setting_is_checked_once_where_it_is_read() {
+        for bad in ["Alpha", "-a", "a b", "a/b", &"a".repeat(33)] {
+            let err = resolve_backend(db_raw(None, None, Some(bad)))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("NOTELET_SPACE"), "{err}");
+            assert!(!err.contains(bad), "the value is not echoed: {err}");
+        }
+        assert!(resolve_backend(db_raw(None, None, Some("alpha"))).is_ok());
+    }
+
+    #[test]
+    fn a_database_without_tokens_needs_a_space_to_serve_or_stdio() {
+        for mode in [Mode::Serve, Mode::Stdio] {
+            let backend = resolve_backend(db_raw(None, None, None)).unwrap();
+            let err = backend.serve_plan(mode).unwrap_err().to_string();
+            assert!(
+                err.contains("NOTELET_SPACE is required") && err.contains("no default"),
+                "{mode:?}: {err}"
+            );
+            let plan = resolve_backend(db_raw(None, None, Some("alpha")))
+                .unwrap()
+                .serve_plan(mode)
+                .unwrap();
+            assert!(
+                matches!(&plan, ServePlan::DatabaseFixed { space, .. } if space.as_str() == "alpha"),
+                "{plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_database_serve_with_entries_takes_each_entrys_space() {
+        let text = format!("alpha/alice:{} beta/bob:{}", hex_of("a"), hex_of("b"));
+        let plan = resolve_backend(db_raw(Some(&text), None, None))
+            .unwrap()
+            .serve_plan(Mode::Serve)
+            .unwrap();
+        let ServePlan::DatabaseTokens { tokens, .. } = plan else {
+            panic!("expected per-token spaces")
+        };
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens.lookup("b").unwrap().space.as_str(), "beta");
+        // `stdio` has no credential: it needs NOTELET_SPACE whatever the table says
+        let err = resolve_backend(db_raw(Some(&text), None, None))
+            .unwrap()
+            .serve_plan(Mode::Stdio)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("NOTELET_SPACE is required"), "{err}");
+        let plan = resolve_backend(db_raw(Some(&text), None, Some("alpha")))
+            .unwrap()
+            .serve_plan(Mode::Stdio)
+            .unwrap();
+        assert!(matches!(plan, ServePlan::DatabaseFixed { .. }));
+    }
+
+    #[test]
+    fn the_single_token_goes_with_the_space_setting() {
+        // NOTELET_TOKEN alone: no space to reach
+        let err = resolve_backend(db_raw(None, Some("legacy"), None))
+            .unwrap()
+            .serve_plan(Mode::Serve)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("NOTELET_TOKEN needs NOTELET_SPACE"), "{err}");
+        // with it: one entry in that space, written as the fallback actor
+        let plan = resolve_backend(db_raw(None, Some("legacy"), Some("alpha")))
+            .unwrap()
+            .serve_plan(Mode::Serve)
+            .unwrap();
+        let ServePlan::DatabaseTokens { tokens, .. } = plan else {
+            panic!("expected per-token spaces")
+        };
+        let g = tokens.lookup("legacy").unwrap();
+        assert_eq!((g.space.as_str(), g.actor.as_str()), ("alpha", "mcp"));
+        // its space is NOTELET_SPACE's, and it says so (it has no entry)
+        assert_eq!(g.by, GrantedBy::SpaceSetting);
+        // next to entries, it is one more
+        let text = format!("beta/bob:{}", hex_of("b"));
+        let plan = resolve_backend(db_raw(Some(&text), Some("legacy"), Some("alpha")))
+            .unwrap()
+            .serve_plan(Mode::Serve)
+            .unwrap();
+        let ServePlan::DatabaseTokens { tokens, .. } = plan else {
+            panic!("expected per-token spaces")
+        };
+        assert_eq!(tokens.len(), 2);
+        // the same token also listed: refused where the environment is read
+        let text = format!("alpha/alice:{}", hex_of("legacy"));
+        let err = resolve_backend(db_raw(Some(&text), Some("legacy"), Some("alpha")))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("also listed"), "{err}");
+    }
+
+    #[test]
+    fn a_space_setting_that_nothing_would_use_is_refused() {
+        let text = format!("beta/bob:{}", hex_of("b"));
+        let err = resolve_backend(db_raw(Some(&text), None, Some("alpha")))
+            .unwrap()
+            .serve_plan(Mode::Serve)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nothing would use it"), "{err}");
+    }
+
+    #[test]
+    fn a_remote_plan_carries_no_space() {
+        let text = format!("alice:{}", hex_of("a"));
+        for mode in [Mode::Serve, Mode::Stdio] {
+            let plan = resolve_backend(remote_raw(Some(&text), None))
+                .unwrap()
+                .serve_plan(mode)
+                .unwrap();
+            let ServePlan::Remote { tokens, .. } = plan else {
+                panic!("expected a remote plan")
+            };
+            assert_eq!(tokens.len(), 1);
+        }
+    }
+
+    #[test]
+    fn has_tokens_counts_entries_and_the_single_token() {
+        let text = format!("alpha/alice:{}", hex_of("a"));
+        assert!(!resolve_backend(db_raw(None, None, Some("a")))
+            .unwrap()
+            .has_tokens());
+        assert!(resolve_backend(db_raw(Some(&text), None, None))
+            .unwrap()
+            .has_tokens());
+        assert!(resolve_backend(db_raw(None, Some("t"), Some("a")))
+            .unwrap()
+            .has_tokens());
+        assert!(!resolve_backend(remote_raw(None, None))
+            .unwrap()
+            .has_tokens());
+        let text = format!("alice:{}", hex_of("a"));
+        assert!(resolve_backend(remote_raw(Some(&text), None))
+            .unwrap()
+            .has_tokens());
     }
 
     #[test]
@@ -474,7 +1074,6 @@ mod tests {
         let stale = resolve_file_root(Some("/no/such/directory/for/notelet".into()));
         assert_eq!(stale, Some(PathBuf::from("/no/such/directory/for/notelet")));
         let cfg = |root: Option<PathBuf>| Config {
-            tokens: TokenTable::default(),
             bind: Config::DEFAULT_BIND.parse().unwrap(),
             actor: "mcp".into(),
             file_root: root,
@@ -490,15 +1089,25 @@ mod tests {
         assert!(cfg(Some(file.into())).check_file_root().is_err());
     }
 
-    fn some(s: &str) -> Option<String> {
-        Some(s.to_string())
+    fn raw_stores(database: Option<&str>, remote: Option<&str>, token: Option<&str>) -> Raw {
+        Raw {
+            database_url: database.map(str::to_string),
+            remote_url: remote.map(str::to_string),
+            remote_token: token.map(str::to_string),
+            actor: "mcp".into(),
+            ..Raw::default()
+        }
     }
 
     #[test]
     fn remote_and_database_together_refuse_to_start() {
-        let err = resolve_backend(some("pg://x"), some("http://127.0.0.1:1/mcp"), None)
-            .unwrap_err()
-            .to_string();
+        let err = resolve_backend(raw_stores(
+            Some("pg://x"),
+            Some("http://127.0.0.1:1/mcp"),
+            None,
+        ))
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("both set"), "{err}");
         assert!(
             !err.contains("pg://x") && !err.contains("127.0.0.1"),
@@ -508,9 +1117,13 @@ mod tests {
 
     #[test]
     fn remote_alone_needs_no_database_url() {
-        let b =
-            resolve_backend(None, some("http://127.0.0.1:1/mcp"), some("s3cr3t-value")).unwrap();
-        let Backend::Remote(r) = b else {
+        let b = resolve_backend(raw_stores(
+            None,
+            Some("http://127.0.0.1:1/mcp"),
+            Some("s3cr3t-value"),
+        ))
+        .unwrap();
+        let Backend::Remote { remote: r, .. } = b else {
             panic!("expected remote")
         };
         assert_eq!(r.url, "http://127.0.0.1:1/mcp");
@@ -522,28 +1135,35 @@ mod tests {
             "{dbg}"
         );
         // empty values are unset
-        let b = resolve_backend(some(""), some("http://h/mcp"), some("")).unwrap();
+        let b = resolve_backend(raw_stores(Some(""), Some("http://h/mcp"), Some(""))).unwrap();
         assert!(matches!(
             b,
-            Backend::Remote(RemoteConfig { token: None, .. })
+            Backend::Remote {
+                remote: RemoteConfig { token: None, .. },
+                ..
+            }
         ));
     }
 
     #[test]
     fn a_store_is_required_and_a_remote_url_must_be_http() {
-        let err = resolve_backend(None, None, None).unwrap_err().to_string();
+        let err = resolve_backend(raw_stores(None, None, None))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("NOTELET_DATABASE_URL"), "{err}");
-        assert!(resolve_backend(None, some("ftp://h"), None).is_err());
-        assert_eq!(
-            resolve_backend(some("pg://x"), None, None).unwrap(),
-            Backend::Database("pg://x".into())
-        );
+        assert!(resolve_backend(raw_stores(None, Some("ftp://h"), None)).is_err());
+        let b = resolve_backend(raw_stores(Some("pg://x"), None, None)).unwrap();
+        assert_eq!(b.database_url("migrate").unwrap(), "pg://x");
+        // the database URL never shows in Debug
+        assert!(!format!("{b:?}").contains("pg://x"));
     }
 
     #[test]
     fn the_local_cache_switch_is_a_bool_read_only_for_a_remote() {
-        let remote = || match resolve_backend(None, some("http://h/mcp"), None).unwrap() {
-            Backend::Remote(r) => r,
+        let remote = || match resolve_backend(raw_stores(None, Some("http://h/mcp"), Some("tok")))
+            .unwrap()
+        {
+            Backend::Remote { remote, .. } => remote,
             Backend::Database(_) => panic!("expected remote"),
         };
         // off by default: a resolved backend never carries the switch
@@ -569,96 +1189,123 @@ mod tests {
             );
         }
         // a database backend never reads it, so it cannot fail there
-        let mut db = resolve_backend(some("pg://x"), None, None).unwrap();
+        let mut db = resolve_backend(raw_stores(Some("pg://x"), None, None)).unwrap();
         db.read_local_cache_env().unwrap();
-        assert_eq!(db, Backend::Database("pg://x".into()));
+        assert_eq!(db.database_url("x").unwrap(), "pg://x");
     }
 
     #[test]
     fn cache_dir_is_keyed_by_the_url_and_follows_xdg_then_home() {
         let url = "http://127.0.0.1:9/mcp";
-        let key = cache_dir(url, Some("/x"), None, false).unwrap();
+        let key = cache_dir(url, Some("tok-a"), Some("/x"), None, false).unwrap();
         let name = key.file_name().unwrap().to_str().unwrap().to_string();
         assert_eq!(name.len(), 16);
         assert!(name.bytes().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(key, PathBuf::from("/x/notelet").join(&name));
         assert!(!key.to_string_lossy().contains("127.0.0.1"));
+        assert!(!key.to_string_lossy().contains("tok-a"));
         // another url, another directory
         assert_ne!(
-            cache_dir("http://h/mcp", Some("/x"), None, false),
-            Some(key)
+            cache_dir("http://h/mcp", Some("tok-a"), Some("/x"), None, false),
+            Some(key.clone())
         );
         // fallbacks: $HOME/.cache, and ~/Library/Caches on macOS
-        let linux = cache_dir(url, None, Some("/home/u"), false).unwrap();
+        let linux = cache_dir(url, Some("tok-a"), None, Some("/home/u"), false).unwrap();
         assert_eq!(linux, PathBuf::from("/home/u/.cache/notelet").join(&name));
-        let mac = cache_dir(url, None, Some("/Users/u"), true).unwrap();
+        let mac = cache_dir(url, Some("tok-a"), None, Some("/Users/u"), true).unwrap();
         assert_eq!(
             mac,
             PathBuf::from("/Users/u/Library/Caches/notelet").join(&name)
         );
         // a relative or empty XDG_CACHE_HOME is ignored (the spec of XDG)
         for bad in ["", "rel/dir"] {
-            let d = cache_dir(url, Some(bad), Some("/home/u"), false).unwrap();
+            let d = cache_dir(url, Some("tok-a"), Some(bad), Some("/home/u"), false).unwrap();
             assert_eq!(d, linux);
         }
         // nothing to build on
-        assert_eq!(cache_dir(url, None, None, false), None);
-        assert_eq!(cache_dir(url, None, Some("rel"), false), None);
+        assert_eq!(cache_dir(url, Some("tok-a"), None, None, false), None);
+        assert_eq!(
+            cache_dir(url, Some("tok-a"), None, Some("rel"), false),
+            None
+        );
+    }
+
+    #[test]
+    fn cache_dir_differs_by_the_token_digest() {
+        let url = "http://h/mcp";
+        let dir = |t: Option<&str>| cache_dir(url, t, Some("/x"), None, false).unwrap();
+        // the same url and token: the same directory (it is a cache of that connection)
+        assert_eq!(dir(Some("tok-a")), dir(Some("tok-a")));
+        // the same url, another token (another space, possibly): another directory
+        assert_ne!(dir(Some("tok-a")), dir(Some("tok-b")));
+        // no token at all is a key of its own
+        assert_ne!(dir(None), dir(Some("tok-a")));
+        assert_ne!(dir(None), dir(Some("")));
     }
 
     #[test]
     fn database_commands_fail_clearly_on_a_remote() {
-        let remote = resolve_backend(None, some("http://h/mcp"), None).unwrap();
-        for cmd in ["migrate", "import", "export"] {
+        let remote = resolve_backend(raw_stores(None, Some("http://h/mcp"), None)).unwrap();
+        for cmd in ["migrate", "import", "export", "space"] {
             let err = remote.database_url(cmd).unwrap_err().to_string();
             assert!(
                 err.contains(cmd) && err.contains("NOTELET_REMOTE_URL"),
                 "{err}"
             );
         }
-        let db = Backend::Database("pg://x".into());
+        let db = resolve_backend(raw_stores(Some("pg://x"), None, None)).unwrap();
         assert_eq!(db.database_url("import").unwrap(), "pg://x");
     }
 
     #[test]
     fn leading_bom_is_ignored() {
-        let t = parse(&format!("\u{feff}# c\nalice:{}", hex_of("a"))).unwrap();
-        assert_eq!(t.lookup("a").unwrap().as_str(), "alice");
-        let t = parse(&format!("\u{feff}alice:{}", hex_of("a"))).unwrap();
+        let t = db_table(&format!("\u{feff}# c\nalpha/alice:{}", hex_of("a"))).unwrap();
+        assert_eq!(t.lookup("a").unwrap().actor.as_str(), "alice");
+        let t = db_table(&format!("\u{feff}alpha/alice:{}", hex_of("a"))).unwrap();
         assert_eq!(t.len(), 1);
     }
 
     #[test]
     fn a_pasted_token_is_refused_without_echo() {
         let tok = format!("{TOKEN_PREFIX}{}", "ab".repeat(32));
-        let err = parse(&format!("alice:{tok}")).unwrap_err().to_string();
-        assert!(
-            err.contains("entry 1") && err.contains("this is a token"),
-            "{err}"
-        );
-        assert!(!err.contains(&tok));
-    }
-
-    #[test]
-    fn single_token_joins_the_table_as_the_fallback_actor() {
-        let mut t = parse(&format!("alice:{}", hex_of("a"))).unwrap();
-        add_single_token(&mut t, "legacy", "mcp").unwrap();
-        assert_eq!(t.lookup("legacy").unwrap().as_str(), "mcp");
-        assert_eq!(t.lookup("a").unwrap().as_str(), "alice");
-        // the same token also listed: refused
-        assert!(add_single_token(&mut t, "a", "mcp").is_err());
+        for err in [
+            db_table(&format!("alpha/alice:{tok}")).unwrap_err(),
+            remote_table(&format!("alice:{tok}")).unwrap_err(),
+        ] {
+            let err = err.to_string();
+            assert!(
+                err.contains("entry 1") && err.contains("this is a token"),
+                "{err}"
+            );
+            assert!(!err.contains(&tok));
+        }
     }
 
     #[test]
     fn duplicate_digest_is_an_error_even_for_one_actor() {
         let h = hex_of("a");
-        let err = parse(&format!("alice:{h} bob:{h}"))
+        let err = db_table(&format!("alpha/alice:{h} beta/bob:{h}"))
             .unwrap_err()
             .to_string();
         assert!(
             err.contains("entry 2") && err.contains("already listed"),
             "{err}"
         );
-        assert!(parse(&format!("alice:{h} alice:{}", h.to_uppercase())).is_err());
+        assert!(db_table(&format!("alpha/alice:{h} alpha/alice:{}", h.to_uppercase())).is_err());
+        assert!(remote_table(&format!("alice:{h} alice:{h}")).is_err());
+    }
+
+    #[test]
+    fn a_database_url_is_not_shown_in_a_plan() {
+        let plan = resolve_backend(db_raw(None, None, Some("alpha")))
+            .unwrap()
+            .serve_plan(Mode::Stdio)
+            .unwrap();
+        assert!(!format!("{plan:?}").contains("pg://x"));
+        let ServePlan::DatabaseFixed { url, space } = plan else {
+            panic!("expected a fixed space")
+        };
+        assert_eq!(url.as_str(), "pg://x");
+        assert_eq!(space, name("alpha"));
     }
 }

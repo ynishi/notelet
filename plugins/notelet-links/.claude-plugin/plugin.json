@@ -1,6 +1,6 @@
 {
   "name": "notelet-links",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Links to the notelet notes this session wrote, above the prompt and in /notes",
   "author": {
     "name": "Yutaka Nishimura"
@@ -11,10 +11,10 @@
   "keywords": ["notelet", "notes", "mcp", "links"],
   "types": "./types/index.d.ts",
   "userConfig": {
-    "ui_base_url": {
+    "ui_servers": {
       "type": "string",
-      "title": "notelet /ui base URL",
-      "description": "Where the browser view is served, without /ui (e.g. http://127.0.0.1:8080). Empty: paths are shown without links.",
+      "title": "notelet /ui base per MCP server",
+      "description": "JSON object from an MCP server name to its browser view, e.g. {\"notelet\":{\"base\":\"https://notes.example.com\",\"space\":\"alpha\"}}. base: where /ui is served, without /ui. space (optional): the space of that server's token. Empty: paths are shown without links.",
       "default": ""
     }
   }

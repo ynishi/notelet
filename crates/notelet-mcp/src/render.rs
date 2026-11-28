@@ -18,7 +18,21 @@
 //! escaped heading line, never from raw HTML.
 //!
 //! Links are not resolved against the store: a relative link in a note is
-//! whatever the browser makes of it.
+//! whatever the browser makes of it. (The view serves a note at
+//! `/ui/s/<space>/note/<path>`, so a relative link resolves inside the same
+//! space, and an absolute `/ui/...` link written in a note reaches the space
+//! of the reader's token through the redirect of the old URLs, see
+//! [`crate::ui`]. The renderer builds no link to a space or a note itself.)
+//!
+//! **A reference is relative to its space.** `notelet:<path>@v<version>` (and
+//! the section form, [`note_markdown`]) names a path and a version and no
+//! space. That was decided on purpose, so that references already written in
+//! notes keep working: a reference means the note at that path *in the space
+//! the reader is in*, and resolved in another space it names another note (or
+//! none). A reference does not cross spaces, and nothing says which space it
+//! came from; the browser view shows it inside a page of one space, which is
+//! the only context it has. This is one of the places where local state
+//! does not record its space (see [`crate`], "Spaces").
 //!
 //! Only Markdown notes go through the Markdown renderer. [`is_markdown_path`]
 //! decides on the extension of the last path segment (none, `md`,
@@ -31,7 +45,8 @@ use std::ops::Range;
 
 use pulldown_cmark::{html, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 
-/// The reference of a whole note: `notelet:<path>@v<version>`.
+/// The reference of a whole note: `notelet:<path>@v<version>`. It has no
+/// space: it is relative to the space it is read in (see the module doc).
 pub fn note_ref(path: &str, version: i64) -> String {
     format!("notelet:{path}@v{version}")
 }

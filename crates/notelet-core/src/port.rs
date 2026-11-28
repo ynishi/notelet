@@ -1,12 +1,31 @@
-//! The storage port. [`NoteRepo`] is the whole contract between the service
-//! and an adapter. There are three: the Postgres adapter ([`crate::pg`]) and
-//! the in-memory adapter ([`crate::memory`]) in this crate, and the remote
-//! adapter in `notelet-mcp`, which forwards each method to the MCP tool of
-//! another notelet and so lets a process serve with no database. The MCP
-//! binary holds the chosen one as `Arc<dyn NoteRepo>`. An adapter that is not
-//! the store itself may not be able to honour every argument: the remote
-//! one cannot send `by` (the remote records the actor of the token it
-//! presents), which is why `by` is the caller's request, not a guarantee.
+//! The storage ports. [`NoteRepo`] is the whole contract between the service
+//! and an adapter for notes; [`Spaces`] is the contract for the spaces that
+//! hold them.
+//!
+//! **A `NoteRepo` is the notes of one space.** Its ten methods take no space
+//! argument: the space is fixed when the repository is made, and every
+//! method works inside it and nowhere else. There are four implementations:
+//! the Postgres adapter ([`crate::pg`]) and the in-memory adapter
+//! ([`crate::memory`]) in this crate, and, in `notelet-mcp`, the remote
+//! adapter, which forwards each method to the MCP tool of another notelet
+//! and so lets a process serve with no database, and the local cache, which
+//! answers from a snapshot of such a remote. The last two cannot honour a
+//! space argument at all: the other notelet decides the space by the token
+//! it is given, which is why the space is not an argument. The MCP binary
+//! holds the chosen one as `Arc<dyn NoteRepo>`. An adapter that is not the
+//! store itself may also not be able to honour every other argument: the
+//! remote one cannot send `by` (the remote records the actor of the token
+//! it presents), which is why `by` is the caller's request, not a
+//! guarantee.
+//!
+//! **[`Spaces`] makes the bound repositories.** The Postgres repository is
+//! made only by [`Spaces::open`] (its constructor is crate-private), so a
+//! Postgres repository without a space does not exist; the in-memory spaces
+//! hand theirs out the same way. The one other way to get an in-memory
+//! repository is [`crate::memory::MemoryNoteRepo::default`], a separate
+//! store with a single hidden space, for tests. `notelet-mcp` does not call
+//! the port directly either: [`crate::service::SpaceService`] stands in front
+//! of it, so a transport touches services only.
 //!
 //! The port carries the locking semantics ([`NoteRepo::put`],
 //! [`NoteRepo::delete`]) because the check-and-write must be atomic inside
@@ -19,9 +38,57 @@ use async_trait::async_trait;
 
 use crate::domain::{
     DumpEntry, Filter, Note, NoteMeta, NotePath, NoteView, Page, PageOut, Revision, RevisionMeta,
-    SearchHit, Tail,
+    SearchHit, Space, SpaceName, Tail,
 };
 use crate::error::CoreError;
+
+/// A space that was opened: the value that names it and the repository bound
+/// to it. Both come from the one lookup in [`Spaces::open`], so the repository
+/// and the id and name shown for it cannot disagree.
+#[derive(Clone)]
+pub struct OpenSpace {
+    pub space: Space,
+    pub repo: Arc<dyn NoteRepo>,
+}
+
+/// The spaces of one store: named, closed sets of notes. A space owns its
+/// notes and their revisions; removing the space removes them. Which space a
+/// call reaches is never an argument of a note operation, it is decided by
+/// which repository the caller holds (see [`Spaces::open`]).
+///
+/// Names are validated before they get here ([`SpaceName`]); the adapter
+/// decides whether a name is taken or missing and answers
+/// [`CoreError::SpaceExists`] or [`CoreError::SpaceNotFound`]. No operation
+/// creates a space as a side effect: a mistyped name in `open` creates
+/// nothing.
+#[async_trait]
+pub trait Spaces: Send + Sync {
+    /// The space called `name`, with the repository of its notes.
+    /// [`CoreError::SpaceNotFound`] if there is none. The repository stays
+    /// bound to this space's id for as long as it lives: if the space is
+    /// deleted or renamed afterwards, the repository still means the same
+    /// space (renamed) or no space at all (deleted; every write then, `put`,
+    /// `append` and `delete` alike, answers [`CoreError::SpaceNotFound`] and
+    /// changes nothing, also a replace or a delete of a note that went with
+    /// the space; reads come back empty).
+    async fn open(&self, name: &SpaceName) -> Result<OpenSpace, CoreError>;
+
+    /// Every space, ordered by name.
+    async fn list(&self) -> Result<Vec<Space>, CoreError>;
+
+    /// Make an empty space. [`CoreError::SpaceExists`] if the name is taken.
+    async fn create(&self, name: &SpaceName) -> Result<Space, CoreError>;
+
+    /// Change the name of the space `from` to `to`; the id, and so every
+    /// note and revision, stays. [`CoreError::SpaceNotFound`] if `from` does
+    /// not exist, [`CoreError::SpaceExists`] if `to` is taken by another
+    /// space. Renaming a space to its own name changes nothing and succeeds.
+    async fn rename(&self, from: &SpaceName, to: &SpaceName) -> Result<Space, CoreError>;
+
+    /// Remove the space with all its notes and revisions.
+    /// [`CoreError::SpaceNotFound`] if there is none. It cannot be undone.
+    async fn delete(&self, name: &SpaceName) -> Result<(), CoreError>;
+}
 
 /// What `put` reports: the note as stored, and whether anything changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +99,12 @@ pub struct PutResult {
     pub changed: bool,
 }
 
-/// A store of notes keyed by path.
+/// The notes of one space, keyed by path. The same path in another space is
+/// another note: nothing here reads, writes, lists, searches, dumps or
+/// recalls the history of a note outside the space the repository is bound
+/// to. An implementation that is not given its space by a [`Spaces`] (the
+/// remote and cache adapters of `notelet-mcp`) is bound by whoever decides
+/// the space on its far side.
 #[async_trait]
 pub trait NoteRepo: Send + Sync {
     /// The note at `path`, if any.
