@@ -25,6 +25,98 @@
 //! `import` / `export` (not MCP tools) in [`transfer`]; the read-only
 //! browser view (`/ui`, HTTP Basic, no writes) in [`ui`], rendering through
 //! [`render`].
+//!
+//! ## Spaces
+//!
+//! A store is one tree of paths, and every token reads and writes all of it
+//! ([`auth`]: a token only names the actor). The clients are coding agents,
+//! and an agent reads what it can list and copies what it has read. So two
+//! sets of notes that must not mix (say, the notes of two clients) do mix
+//! once they share a store; a path convention such as `client-a/...` is a
+//! rule for the agent, not a boundary.
+//!
+//! The unit that keeps them apart is a **space**, and a space is one
+//! instance: one process, one database, one database role, one token table.
+//! A client switches spaces by switching its connection (URL and token) and
+//! in no other way. notelet has no name for a space and no feature that
+//! refers to one; that is the point.
+//!
+//! - **Space**: a closed world of notes. A path identifies a note inside one
+//!   space only.
+//! - **Principal**: whoever holds a token of the space. It reads and writes
+//!   every note there; nothing finer exists.
+//! - **Threat**: mixing by accident, not an attacker. An agent that can list
+//!   two sets of notes will carry text from one to the other.
+//! - **Unit of the guarantee**: the connection (one URL, one token).
+//!
+//! Given the operator preconditions below, notelet guarantees:
+//!
+//! | guarantee | why it holds |
+//! |---|---|
+//! | **Closed**: a connection reaches the notes and revisions of its own space only, through every tool, `/ui` and `note_dump` | a process opens exactly one store, and refuses to start with both a database and a remote configured ([`config`]) |
+//! | **Unnameable**: no argument, path syntax, tool or resource refers to another space | no tool argument selects a store; the resources are the bundled guides |
+//! | **Exclusive**: a connection is in one space from start to end | the store is chosen once at startup; there is nothing to switch inside a connection |
+//! | **Physical**: two spaces share no database, so a wrong query cannot cross | the SQL names its tables unqualified and uses nothing that reaches another database |
+//! | **No carrier**: no notelet mechanism moves a body from one space to another; a transfer is `export` then `import`, run by a person | `import` / `export` exist only on the command line and only with a database ([`transfer`]) |
+//!
+//! These hold by construction; nothing in the code checks them at run time.
+//!
+//! ### Operator preconditions
+//!
+//! Instances do not know each other, so notelet does not check these; they
+//! are the operator's to keep, and breaking one is a configuration mistake.
+//!
+//! - Each space has its own database, and its database role has no rights on
+//!   another space's database.
+//! - No instance of one space uses an instance of another as its store
+//!   (`NOTELET_REMOTE_URL`, see [`remote`]).
+//! - Tokens are per space: the same token is not listed in two instances.
+//! - Each client registration has its own `NOTELET_FILE_ROOT`. A file under
+//!   the root does not record which store it came from, so with a shared root
+//!   a body written by `to_file` from one space can be put into another by
+//!   `from_file` ([`files`]).
+//! - A URL keeps pointing at the same store. The local cache is keyed by the
+//!   remote URL alone ([`local_cache`]); if the store behind a URL changes,
+//!   delete the cache directory.
+//! - `import` / `export` are run with the database URL of the intended space.
+//! - A stdio registration sets its variables itself (`NOTELET_DATABASE_URL`
+//!   or `NOTELET_REMOTE_URL`, `NOTELET_FILE_ROOT`) instead of inheriting
+//!   them; an inherited global `DATABASE_URL` counts as a database URL.
+//!
+//! ### Not provided, and why
+//!
+//! - **Device, session or connection-count management.** The principal is
+//!   the token holder; where and how often it connects is outside the model.
+//!   It would stop no mixing and would break ordinary use (several agent
+//!   sessions at once). Revocation is "remove the line and restart"
+//!   ([`auth`]).
+//! - **What a holder of two connections does with what it read.** The
+//!   guarantee is per connection. Giving one agent two connections is the
+//!   holder's choice, like holding the keys to two environments.
+//! - **Separation of local copies.** The local cache, the file root and an
+//!   `export` tree put bodies on the client machine when the operator turns
+//!   them on; they are protected by file permissions only.
+//! - **A space in a reference.** `notelet:<path>@v<version>` ([`render`])
+//!   carries a path and a version. Resolved in another space it names another
+//!   note.
+//! - **Sync or references between spaces.** Separation is preferred over
+//!   convenience.
+//! - **Erasing history.** `note_delete` keeps the removed body as a revision,
+//!   and `note_history` answers for a path whose note is gone. After a note is
+//!   moved to another space and deleted, its body can still be read in the
+//!   space it left. Removing it is a database operation outside notelet.
+//! - **Secrecy from the operator or the host.** Bodies are plain text in
+//!   Postgres.
+//!
+//! ### The cause behind the local preconditions
+//!
+//! An instance has no identity, so local state (a file under the file root,
+//! a cache snapshot, a reference) cannot say which store it belongs to. The
+//! shared file root, the reused URL and the space-less reference are all this
+//! one gap. It is left to these docs and the operator while spaces are few.
+//! Closing it would mean an instance name written into local state, so that a
+//! mismatch is refused, and a check that finds two registrations sharing a
+//! file root; neither exists.
 
 mod auth;
 mod config;

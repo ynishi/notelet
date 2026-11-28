@@ -142,6 +142,32 @@ url = "https://<host>/mcp"
 bearer_token_env_var = "NOTELET_TOKEN"
 ```
 
+### Spaces
+
+Every token reads and writes the whole store, so a path prefix does not keep two sets of notes apart (say, the notes of two clients): an agent copies what it can list. The unit that does is a **space**, and a space is one instance: one process, one database, one database role, one token table. notelet has no name for a space; a client switches spaces by switching its connection (URL and token). What this guarantees, and what it leaves out, is in the `notelet-mcp` crate doc ("Spaces").
+
+To add a space:
+
+1. Create a database for it and a role that has rights on that database only.
+2. Run another instance of the same binary against it, with its own tokens (`notelet-mcp token <actor>`, entries in a tokens file of its own). Migrations are applied on start, as for the first.
+3. Register it in the client as a separate server, with its own URL and token, and (for local mode) its own `NOTELET_FILE_ROOT`.
+4. To move notes into it, `export` from the old space and `import` into the new one, each run with that space's database URL. The moved notes' bodies stay readable in the old space through `note_history`, even after `note_delete`; removing them is a database operation outside notelet.
+
+```sh
+NOTELET_DATABASE_URL=postgres://...  notelet-mcp export ./move --prefix x  # the space the notes leave
+NOTELET_DATABASE_URL=postgres://...  notelet-mcp import ./move             # the space they join (same paths)
+```
+
+notelet does not check the following; instances do not know each other, so breaking one is a configuration mistake:
+
+- Each space has its own database, and its role has no rights on another space's database.
+- No instance of one space uses an instance of another as its store (`NOTELET_REMOTE_URL`).
+- Tokens are per space: the same token is not listed in two instances.
+- Each client registration has its own `NOTELET_FILE_ROOT`. A file there does not record which store it came from, so with a shared root a body written by `to_file` from one space can be put into another by `from_file`.
+- A URL keeps pointing at the same store. The local cache is keyed by the URL alone; if the store behind a URL changes, delete the cache directory.
+- `import` / `export` are run with the database URL of the intended space.
+- A stdio registration sets its variables itself (`NOTELET_DATABASE_URL` or `NOTELET_REMOTE_URL`, `NOTELET_FILE_ROOT`) instead of inheriting them; an inherited `DATABASE_URL` counts.
+
 ## Browser view
 
 `serve` also answers a read-only HTML view of the store under `/ui/`, for a person who wants to read notes without an MCP client:
