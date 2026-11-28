@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows Keep
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/ynishi/notelet/compare/v0.8.2...v0.9.0) - 2026-11-28
+
+### Added
+
+- add spaces, named and separately managed sets of notes in one store
+
 ## [0.8.2](https://github.com/ynishi/notelet/compare/v0.8.1...v0.8.2) - 2026-11-28
 
 ### Other
