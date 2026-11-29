@@ -373,9 +373,57 @@ pub fn query_value(s: &str) -> String {
     out
 }
 
+/// `text` as a QR code, an inline `<svg>` element (black modules on a white
+/// ground with a quiet zone, so it scans in a dark page too). The `<svg>` is
+/// drawing only: no script, no external reference, so the page's
+/// `Content-Security-Policy` needs no change. `Err` when `text` cannot be
+/// encoded (too long: a login URL is a few hundred bytes, far below the
+/// limit) or when the rendering has no `<svg>` element; the caller shows no
+/// image rather than a broken one.
+pub fn qr_svg(text: &str) -> Result<String, QrError> {
+    use qrcode::render::svg;
+    let code = qrcode::QrCode::new(text.as_bytes()).map_err(QrError::Encode)?;
+    let doc = code
+        .render::<svg::Color>()
+        .min_dimensions(240, 240)
+        .quiet_zone(true)
+        .build();
+    // drop the XML declaration (and any doctype): the element goes in HTML
+    match doc.find("<svg") {
+        Some(at) => Ok(doc[at..].to_string()),
+        None => Err(QrError::Empty),
+    }
+}
+
+/// Why [`qr_svg`] made no image.
+#[derive(Debug, thiserror::Error)]
+pub enum QrError {
+    /// The text cannot be encoded as a QR code (too long).
+    #[error("the text cannot be encoded as a QR code: {0:?}")]
+    Encode(qrcode::types::QrError),
+    /// The renderer produced no `<svg>` element.
+    #[error("the QR code rendered to no <svg> element")]
+    Empty,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_qr_code_is_an_inline_svg_without_script() {
+        let svg = qr_svg("https://notes.invalid/ui/login?code=abc").unwrap();
+        assert!(svg.starts_with("<svg"), "{svg}");
+        assert!(svg.trim_end().ends_with("</svg>"), "{svg}");
+        assert!(!svg.contains("<script") && !svg.contains("href"), "{svg}");
+    }
+
+    #[test]
+    fn a_text_too_long_for_a_qr_code_is_an_error() {
+        let err = qr_svg(&"x".repeat(5000)).unwrap_err();
+        assert!(matches!(err, QrError::Encode(_)), "{err}");
+        assert!(err.to_string().contains("QR code"), "{err}");
+    }
 
     #[test]
     fn raw_html_is_escaped_text() {

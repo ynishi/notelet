@@ -16,6 +16,29 @@
 //! read-only browser view under `/ui` (see [`crate::ui`]). `/healthz` stays
 //! open so a platform health probe needs no secret.
 //!
+//! # A second way in to the view: a cookie
+//!
+//! A phone has no keyboard worth typing a token on, so the browser view has a
+//! second way in next to Basic: a signed session cookie, handed out by
+//! scanning a QR code that a screen already signed in with Basic shows
+//! ([`crate::ui`]; the codec and its rules are [`crate::ui_login`]). It is a
+//! second *entrance* to the same credential, not a second credential: a cookie
+//! names a token by its digest, and every request that carries one is resolved
+//! with [`Resolver::resolve_digest`] against the same table as a Basic
+//! password, so it reaches the same space, actor and service and nothing else.
+//! `/mcp` does not accept it.
+//!
+//! The cookie is signed with a **secret of its own** (`NOTELET_UI_SECRET`, see
+//! [`crate::config`]), never with a digest: the table is allowed to be read by
+//! an operator or a backup, and anyone who could read it could otherwise forge
+//! a cookie. The secret rides in [`Access::Tokens`] as `login`; without one
+//! the view has Basic only, and [`Access::Open`] cannot have one.
+//!
+//! **Revocation** follows from this: remove a token's line and restart, and
+//! its cookies stop working at once (their digest is no longer in the table);
+//! change the secret, and every cookie stops. A single phone cannot be ended
+//! on its own, because the server keeps no session table.
+//!
 //! The table holds digests, never tokens, so the file or variable that lists
 //! them can be read by an operator or a backup without exposing a working
 //! credential. The lookup is a hash-map probe on the digest of the presented
@@ -38,7 +61,9 @@
 //!   ([`CurrentSpace::Cached`]). Nothing is made per request.
 //! - **chosen per call** by [`Resolver::resolve`]: token -> `&Bound`. This is
 //!   the one function that turns a credential into a space, an actor and a
-//!   service. Both middlewares, [`require_bearer`] for `/mcp` and the Basic
+//!   service (a caller that holds a token's digest instead of the token, the
+//!   view's cookie, uses [`Resolver::resolve_digest`], which `resolve` ends
+//!   with). Both middlewares, [`require_bearer`] for `/mcp` and the Basic
 //!   gate of [`crate::ui`], call it and put the value they got in the request
 //!   (`Extensions`); neither looks at the table, the entry or the space name
 //!   itself.
@@ -125,6 +150,7 @@ use sha2::{Digest, Sha256};
 
 use crate::local_cache::LocalCache;
 use crate::remote::RemoteNoteRepo;
+use crate::ui_login::UiLogin;
 
 /// Who a token writes as: the `updated_by` of its writes. Cheap to clone;
 /// part of a [`Bound`].
@@ -456,7 +482,16 @@ impl Resolver {
     /// What a presented token reaches, or `None` when it is not listed. The
     /// one place a credential becomes a space, an actor and a service.
     pub fn resolve(&self, presented: &str) -> Option<&Bound> {
-        self.bound.get(&digest(presented))
+        self.resolve_digest(&digest(presented))
+    }
+
+    /// What a token reaches, given the digest of the token. The same lookup
+    /// [`Resolver::resolve`] ends with, for a caller that holds a digest and
+    /// not a token: the browser view's login code and session cookie name a
+    /// token by its digest ([`crate::ui_login`]). A digest that is not in the
+    /// table (a token that was removed) reaches nothing.
+    pub fn resolve_digest(&self, digest: &TokenDigest) -> Option<&Bound> {
+        self.bound.get(digest)
     }
 
     /// The number of tokens.
@@ -482,7 +517,16 @@ pub enum Access {
     /// No tokens (loopback binds only): every call is this [`Bound`].
     Open(Bound),
     /// Tokens: each call is the [`Bound`] of its token.
-    Tokens(Arc<Resolver>),
+    Tokens {
+        /// Token -> [`Bound`], for both doors.
+        resolver: Arc<Resolver>,
+        /// The signing secret and lifetimes of the browser view's second
+        /// way in (a cookie, see the module doc), when the operator set a
+        /// secret. `/mcp` never looks at it. [`Access::Open`] has no such
+        /// field: with no credential there is nothing for a cookie to stand
+        /// for.
+        login: Option<UiLogin>,
+    },
 }
 
 impl Access {
@@ -490,13 +534,13 @@ impl Access {
     pub fn binding(&self) -> Binding {
         match self {
             Self::Open(bound) => Binding::Fixed(bound.clone()),
-            Self::Tokens(_) => Binding::PerRequest,
+            Self::Tokens { .. } => Binding::PerRequest,
         }
     }
 
     /// Whether requests must present a token.
     pub fn is_authenticated(&self) -> bool {
-        matches!(self, Self::Tokens(_))
+        matches!(self, Self::Tokens { .. })
     }
 }
 
@@ -762,8 +806,23 @@ mod tests {
         let open = Access::Open(testing::bound("alpha", "me"));
         assert!(matches!(open.binding(), Binding::Fixed(_)));
         assert!(!open.is_authenticated());
-        let tokens = Access::Tokens(Arc::new(Resolver::from_bound([])));
+        let tokens = Access::Tokens {
+            resolver: Arc::new(Resolver::from_bound([])),
+            login: None,
+        };
         assert!(matches!(tokens.binding(), Binding::PerRequest));
         assert!(tokens.is_authenticated());
+    }
+
+    #[tokio::test]
+    async fn a_digest_resolves_like_its_token() {
+        let (_spaces, resolver) = two_spaces().await;
+        let hit = resolver.resolve_digest(&digest("token-b")).unwrap();
+        assert_eq!(hit.actor().as_str(), "bob");
+        assert!(resolver.resolve_digest(&digest("nobody")).is_none());
+        assert_eq!(
+            resolver.resolve("token-b").unwrap().actor(),
+            resolver.resolve_digest(&digest("token-b")).unwrap().actor()
+        );
     }
 }

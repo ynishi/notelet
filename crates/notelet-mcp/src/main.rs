@@ -29,8 +29,10 @@
 //! [`resources`]; token lookup, and the one resolution of a call to a space,
 //! an actor and a service, in [`auth`]; the operator's bulk
 //! `import` / `export` (not MCP tools) in [`transfer`]; the read-only
-//! browser view (`/ui/s/<space>/`, HTTP Basic, no writes) in [`ui`], rendering
-//! through [`render`].
+//! browser view (`/ui/s/<space>/`, HTTP Basic or, with `NOTELET_UI_SECRET`,
+//! a session cookie from a QR-code login, no writes) in [`ui`], rendering
+//! through [`render`]; the signed codes and cookies of that login in
+//! [`ui_login`].
 //!
 //! ## Spaces
 //!
@@ -113,6 +115,7 @@ mod resources;
 mod server;
 mod transfer;
 mod ui;
+mod ui_login;
 
 use std::sync::Arc;
 
@@ -518,11 +521,18 @@ async fn open_access(plan: ServePlan, actor: &str) -> anyhow::Result<Access> {
             let spaces = open_database(&url).await?;
             Access::Open(bind_fixed(&spaces, &space, actor).await?)
         }
-        ServePlan::DatabaseTokens { url, tokens } => {
+        ServePlan::DatabaseTokens { url, tokens, login } => {
             let spaces = open_database(&url).await?;
-            Access::Tokens(Arc::new(Resolver::open(tokens, &spaces).await?))
+            Access::Tokens {
+                resolver: Arc::new(Resolver::open(tokens, &spaces).await?),
+                login,
+            }
         }
-        ServePlan::Remote { remote, tokens } => {
+        ServePlan::Remote {
+            remote,
+            tokens,
+            login,
+        } => {
             tracing::info!("using a remote notelet as the store");
             let repo =
                 Arc::new(RemoteNoteRepo::connect(&remote.url, remote.token.as_deref()).await?);
@@ -533,7 +543,10 @@ async fn open_access(plan: ServePlan, actor: &str) -> anyhow::Result<Access> {
             if tokens.is_empty() {
                 Access::Open(Bound::new(space, Actor::new(actor), notes))
             } else {
-                Access::Tokens(Arc::new(Resolver::over_remote(tokens, &space, &notes)))
+                Access::Tokens {
+                    resolver: Arc::new(Resolver::over_remote(tokens, &space, &notes)),
+                    login,
+                }
             }
         }
     })

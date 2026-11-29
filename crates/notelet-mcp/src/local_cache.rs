@@ -2186,7 +2186,13 @@ mod tests {
                     actor: "fallback".into(),
                     file_root: None,
                 };
-                crate::server::build_router(&Access::Tokens(Arc::new(resolver)), &cfg)
+                crate::server::build_router(
+                    &Access::Tokens {
+                        resolver: Arc::new(resolver),
+                        login: None,
+                    },
+                    &cfg,
+                )
             }
         };
         let server = Restartable::start(router_in(&made[0]).await).await;

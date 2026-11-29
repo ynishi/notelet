@@ -1,5 +1,6 @@
 //! Environment configuration. Every value has one source; nothing is read
-//! from a file except the tokens, and only when the operator points at one.
+//! from a file except the tokens and the browser view's signing secret, and
+//! only when the operator points at one.
 //!
 //! | variable | meaning | default |
 //! |---|---|---|
@@ -13,6 +14,10 @@
 //! | `NOTELET_TOKEN` | one bearer token, written as `NOTELET_ACTOR`; joins the table above. With a database store it reaches the space `NOTELET_SPACE` names, so it needs that variable | none |
 //! | `NOTELET_TOKEN_FILE` | read that token from this file instead (trailing newline stripped) | none |
 //! | `NOTELET_SPACE` | database store only: the space every call reaches when the process has no per-token spaces, i.e. `stdio`, a loopback `serve` without tokens, and the single `NOTELET_TOKEN`. **Required there**: there is no default space, so an unset variable stops the start. `stdio` always needs it, whatever `NOTELET_TOKENS` holds (it has no credential, so the entries are not used). A `serve` that has entries in `NOTELET_TOKENS` and no single `NOTELET_TOKEN` refuses it (each entry names its space, so nothing would use it). With a remote store setting it stops the start: the remote decides the space | none |
+//! | `NOTELET_UI_SECRET` | the key that signs the browser view's login codes and session cookies (see "The browser view's secret" below): at least 64 hex digits (32 bytes). Setting it switches on the QR-code login of `/ui`; unset, the view takes HTTP Basic only. Needs a token to be configured (without any, the start is refused: there is no credential for a cookie to stand for) | none |
+//! | `NOTELET_UI_SECRET_FILE` | read the secret from this file instead (wins over `NOTELET_UI_SECRET`; trailing newline stripped) | none |
+//! | `NOTELET_UI_SESSION_DAYS` | days a session cookie lasts from a login or an extension; a whole number, at least 1. Read only when a secret is set | `7` |
+//! | `NOTELET_UI_SESSION_MAX_DAYS` | days after the first login at which a session ends whatever its use (the absolute limit); a whole number, at least `NOTELET_UI_SESSION_DAYS`. Read only when a secret is set | `30` |
 //! | `NOTELET_BIND` | `host:port` for `serve` | `127.0.0.1:8490` |
 //! | `NOTELET_ACTOR` | (same name rule as actors, checked at startup) `updated_by` for `NOTELET_TOKEN`, and for writes with no credential (`stdio`, `import`, a loopback `serve` without tokens) | `mcp` |
 //! | `NOTELET_FILE_ROOT` | an existing directory (checked by `serve` and `stdio` only) that `to_file` / `from_file` / `note_restore` names are relative to; setting it switches on local mode for `stdio`, and for a loopback `serve` that has a token (see [`crate::files`] and [`crate::server`]). It should be outside any repository checkout, since note bodies are private. Files under it do not record their space: **one root per client registration** | none: no file access |
@@ -73,6 +78,31 @@
 //!
 //! A non-loopback bind with an empty table is refused at startup: a hosted
 //! instance must never be reachable without `Authorization: Bearer`.
+//!
+//! # The browser view's secret
+//!
+//! `NOTELET_UI_SECRET[_FILE]` is the key of the QR-code login of `/ui` (see
+//! [`crate::ui`] and [`crate::ui_login`]). It is not a token and not derived
+//! from one: the token table holds digests that may be read, and a key made
+//! from a digest could be forged by whoever read it. Make one with
+//!
+//! ```text
+//! openssl rand -hex 32
+//! ```
+//!
+//! and keep it in a file named by `NOTELET_UI_SECRET_FILE`, like the tokens
+//! file, so that it is not in the process environment of a shared host.
+//!
+//! **Changing the secret signs everyone out**: every session cookie and every
+//! login code made with the old one stops working at once. To end the access
+//! of one token instead, remove its line and restart. Without a secret the
+//! view has HTTP Basic only.
+//!
+//! The values are checked when the environment is read, and a bad one stops
+//! the start: a secret that is not hex or is shorter than 32 bytes, a session
+//! lifetime of 0 days or one that is not a whole number, a maximum shorter
+//! than the lifetime, and a secret with no token configured. An error names
+//! the variable and the rule, never the value.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -84,6 +114,13 @@ use sha2::{Digest, Sha256};
 use crate::auth::{
     digest, valid_actor, Actor, Grant, GrantedBy, TokenDigest, TokenTable, TOKEN_PREFIX,
 };
+use crate::ui_login::{SessionPolicy, UiLogin, UiSecret};
+
+/// `NOTELET_UI_SESSION_DAYS` when unset.
+const DEFAULT_SESSION_DAYS: u32 = 7;
+
+/// `NOTELET_UI_SESSION_MAX_DAYS` when unset.
+const DEFAULT_SESSION_MAX_DAYS: u32 = 30;
 
 /// A database connection string. It is secret, so it never shows in `Debug`.
 #[derive(Clone, PartialEq, Eq)]
@@ -118,6 +155,8 @@ pub enum Backend {
         remote: RemoteConfig,
         /// The tokens this process accepts from its clients: `<actor>:<sha256>`.
         clients: TokenTable<Actor>,
+        /// The browser view's QR-code login, when `NOTELET_UI_SECRET` is set.
+        login: Option<UiLogin>,
     },
 }
 
@@ -131,6 +170,8 @@ pub struct DatabaseConfig {
     single: Option<(TokenDigest, Actor)>,
     /// `NOTELET_SPACE`, parsed.
     space: Option<SpaceName>,
+    /// The browser view's QR-code login, when `NOTELET_UI_SECRET` is set.
+    login: Option<UiLogin>,
 }
 
 /// The remote notelet of [`Backend::Remote`].
@@ -212,6 +253,8 @@ pub enum ServePlan {
     DatabaseTokens {
         url: DatabaseUrl,
         tokens: TokenTable<Grant>,
+        /// The browser view's QR-code login (`None` without a secret).
+        login: Option<UiLogin>,
     },
     /// Another notelet: its space is learned on connect. `tokens` are this
     /// process's own clients (empty on a loopback `serve` without tokens, and
@@ -219,6 +262,9 @@ pub enum ServePlan {
     Remote {
         remote: RemoteConfig,
         tokens: TokenTable<Actor>,
+        /// The browser view's QR-code login (`None` without a secret; never
+        /// `Some` when `tokens` is empty).
+        login: Option<UiLogin>,
     },
 }
 
@@ -278,9 +324,14 @@ impl Backend {
     ///   and a space in an entry were refused when the environment was read.)
     pub fn serve_plan(self, mode: Mode) -> anyhow::Result<ServePlan> {
         match self {
-            Self::Remote { remote, clients } => Ok(ServePlan::Remote {
+            Self::Remote {
+                remote,
+                clients,
+                login,
+            } => Ok(ServePlan::Remote {
                 remote,
                 tokens: clients,
+                login,
             }),
             Self::Database(db) => db.serve_plan(mode),
         }
@@ -294,6 +345,7 @@ impl DatabaseConfig {
             mut entries,
             single,
             space,
+            login,
         } = self;
         let tokenless = entries.is_empty() && single.is_none();
         if mode == Mode::Stdio || tokenless {
@@ -334,6 +386,7 @@ impl DatabaseConfig {
         Ok(ServePlan::DatabaseTokens {
             url,
             tokens: entries,
+            login,
         })
     }
 }
@@ -396,6 +449,63 @@ struct Raw {
     space: Option<String>,
     /// `NOTELET_ACTOR`, already validated.
     actor: String,
+    ui: UiRaw,
+}
+
+/// The raw values of the browser view's login (`NOTELET_UI_*`).
+#[derive(Default)]
+struct UiRaw {
+    /// `NOTELET_UI_SECRET[_FILE]`, hex.
+    secret: Option<String>,
+    /// `NOTELET_UI_SESSION_DAYS`.
+    session_days: Option<String>,
+    /// `NOTELET_UI_SESSION_MAX_DAYS`.
+    session_max_days: Option<String>,
+}
+
+/// Decide the browser view's login from its raw values. `None` without a
+/// secret (the view takes Basic only, and the lifetimes are not looked at).
+/// With one, every rule of [`UiSecret::from_hex`] and [`SessionPolicy::new`]
+/// holds or the start stops, and so does a secret with no token to stand for
+/// (`has_tokens`): without a credential there is nothing for a cookie to
+/// vouch for. No error shows a value.
+fn resolve_ui_login(raw: UiRaw, has_tokens: bool) -> anyhow::Result<Option<UiLogin>> {
+    let Some(secret) = raw.secret.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        has_tokens,
+        "NOTELET_UI_SECRET is set, but no token is configured: the browser login needs \
+         a token to stand for (set NOTELET_TOKENS, NOTELET_TOKENS_FILE or NOTELET_TOKEN, \
+         or unset NOTELET_UI_SECRET)"
+    );
+    let secret =
+        UiSecret::from_hex(&secret).map_err(|e| anyhow::anyhow!("NOTELET_UI_SECRET {e}"))?;
+    let days = ui_days(
+        "NOTELET_UI_SESSION_DAYS",
+        raw.session_days,
+        DEFAULT_SESSION_DAYS,
+    )?;
+    let max_days = ui_days(
+        "NOTELET_UI_SESSION_MAX_DAYS",
+        raw.session_max_days,
+        DEFAULT_SESSION_MAX_DAYS,
+    )?;
+    let policy = SessionPolicy::new(days, max_days).map_err(|e| {
+        anyhow::anyhow!("NOTELET_UI_SESSION_DAYS and NOTELET_UI_SESSION_MAX_DAYS: {e}")
+    })?;
+    Ok(Some(UiLogin::new(secret, policy)))
+}
+
+/// A number of days from `var`: unset or empty is `default`, anything else
+/// must be a whole number (the value is not echoed).
+fn ui_days(var: &str, raw: Option<String>, default: u32) -> anyhow::Result<u32> {
+    match raw.filter(|v| !v.is_empty()) {
+        None => Ok(default),
+        Some(v) => v
+            .parse::<u32>()
+            .map_err(|_| anyhow::anyhow!("{var} must be a whole number of days")),
+    }
 }
 
 /// Choose the backend from the raw values. Empty strings count as unset.
@@ -432,11 +542,13 @@ fn resolve_backend(raw: Raw) -> anyhow::Result<Backend> {
                 }
                 None => None,
             };
+            let login = resolve_ui_login(raw.ui, !entries.is_empty() || single.is_some())?;
             Ok(Backend::Database(DatabaseConfig {
                 url: DatabaseUrl(url),
                 entries,
                 single,
                 space,
+                login,
             }))
         }
         (None, Some(url)) => {
@@ -460,6 +572,7 @@ fn resolve_backend(raw: Raw) -> anyhow::Result<Backend> {
                     "NOTELET_TOKEN is also listed in NOTELET_TOKENS (one token, two entries)"
                 );
             }
+            let login = resolve_ui_login(raw.ui, !clients.is_empty())?;
             Ok(Backend::Remote {
                 remote: RemoteConfig {
                     url,
@@ -468,6 +581,7 @@ fn resolve_backend(raw: Raw) -> anyhow::Result<Backend> {
                     cache_dir: None,
                 },
                 clients,
+                login,
             })
         }
         (None, None) => anyhow::bail!(
@@ -523,8 +637,9 @@ impl Config {
     /// URL, on both, a malformed bind address or `NOTELET_SPACE`, an
     /// unreadable token file, a malformed or duplicated token entry (for a
     /// database an entry without a space, for a remote an entry with one), a
-    /// `NOTELET_SPACE` next to a remote, or an exposed bind without any
-    /// token. Whether a *start* has the space it needs is
+    /// `NOTELET_SPACE` next to a remote, an exposed bind without any
+    /// token, or a bad `NOTELET_UI_*` value (see "The browser view's
+    /// secret" above). Whether a *start* has the space it needs is
     /// [`Backend::serve_plan`], and whether a space exists is decided later,
     /// against the connected database.
     pub fn from_env() -> anyhow::Result<(Self, Backend)> {
@@ -560,6 +675,11 @@ impl Config {
             single_token: token_from_env("NOTELET_TOKEN_FILE", "NOTELET_TOKEN")?,
             space: std::env::var("NOTELET_SPACE").ok(),
             actor: actor.clone(),
+            ui: UiRaw {
+                secret: token_from_env("NOTELET_UI_SECRET_FILE", "NOTELET_UI_SECRET")?,
+                session_days: std::env::var("NOTELET_UI_SESSION_DAYS").ok(),
+                session_max_days: std::env::var("NOTELET_UI_SESSION_MAX_DAYS").ok(),
+            },
         })?;
 
         let file_root = resolve_file_root(std::env::var("NOTELET_FILE_ROOT").ok());
@@ -1031,6 +1151,155 @@ mod tests {
             };
             assert_eq!(tokens.len(), 1);
         }
+    }
+
+    fn ui(secret: Option<&str>, days: Option<&str>, max: Option<&str>) -> UiRaw {
+        UiRaw {
+            secret: secret.map(str::to_string),
+            session_days: days.map(str::to_string),
+            session_max_days: max.map(str::to_string),
+        }
+    }
+
+    /// 32 bytes of hex, a throwaway.
+    fn hex_secret() -> String {
+        "5a".repeat(32)
+    }
+
+    fn db_with_ui(ui: UiRaw) -> anyhow::Result<Backend> {
+        let text = format!("alpha/alice:{}", hex_of("a"));
+        resolve_backend(Raw {
+            ui,
+            ..db_raw(Some(&text), None, None)
+        })
+    }
+
+    // R8
+    #[test]
+    fn the_ui_login_values_are_checked_where_the_environment_is_read() {
+        let secret = hex_secret();
+        let cases: [(UiRaw, &str); 8] = [
+            // a session of 0 days
+            (
+                ui(Some(&secret), Some("0"), None),
+                "NOTELET_UI_SESSION_DAYS",
+            ),
+            // a maximum shorter than the lifetime (the default lifetime is 7)
+            (
+                ui(Some(&secret), None, Some("6")),
+                "NOTELET_UI_SESSION_MAX_DAYS",
+            ),
+            (
+                ui(Some(&secret), Some("10"), Some("9")),
+                "NOTELET_UI_SESSION_MAX_DAYS",
+            ),
+            // not a whole number
+            (
+                ui(Some(&secret), Some("x"), None),
+                "NOTELET_UI_SESSION_DAYS",
+            ),
+            (
+                ui(Some(&secret), None, Some("-3")),
+                "NOTELET_UI_SESSION_MAX_DAYS",
+            ),
+            // a secret that is too short, or not hex
+            (ui(Some(&"5a".repeat(31)), None, None), "NOTELET_UI_SECRET"),
+            (ui(Some(&"zz".repeat(32)), None, None), "NOTELET_UI_SECRET"),
+            (ui(Some(&"5".repeat(65)), None, None), "NOTELET_UI_SECRET"),
+        ];
+        for (raw, var) in cases {
+            let shown = format!("{:?}", (&raw.secret, &raw.session_days));
+            let err = db_with_ui(raw).unwrap_err().to_string();
+            assert!(err.contains(var), "{shown}: {err}");
+            assert!(!err.contains("5a5a") && !err.contains("zzzz"), "{err}");
+        }
+        // the defaults, and an explicit pair
+        for raw in [
+            ui(Some(&secret), None, None),
+            ui(Some(&secret), Some(""), Some("")),
+            ui(Some(&secret), Some("1"), Some("1")),
+            ui(Some(&secret), Some("14"), Some("60")),
+        ] {
+            assert!(db_with_ui(raw).is_ok());
+        }
+    }
+
+    #[test]
+    fn without_a_secret_the_ui_values_are_not_read() {
+        for raw in [
+            ui(None, None, None),
+            ui(Some(""), Some("0"), Some("junk")),
+            ui(None, Some("0"), Some("junk")),
+        ] {
+            let backend = db_with_ui(raw).unwrap();
+            let plan = backend.serve_plan(Mode::Serve).unwrap();
+            let ServePlan::DatabaseTokens { login, .. } = plan else {
+                panic!("expected per-token spaces")
+            };
+            assert!(login.is_none());
+        }
+    }
+
+    // R15
+    #[test]
+    fn a_secret_with_no_token_stops_the_start() {
+        let secret = hex_secret();
+        let databases = [
+            Raw {
+                ui: ui(Some(&secret), None, None),
+                ..db_raw(None, None, Some("alpha"))
+            },
+            Raw {
+                ui: ui(Some(&secret), None, None),
+                ..remote_raw(None, None)
+            },
+        ];
+        for raw in databases {
+            let err = resolve_backend(raw).unwrap_err().to_string();
+            assert!(err.contains("NOTELET_UI_SECRET"), "{err}");
+            assert!(err.contains("no token"), "{err}");
+            assert!(!err.contains(&secret), "{err}");
+        }
+    }
+
+    // R15: with tokens the plan carries the login, for both stores.
+    #[test]
+    fn with_tokens_the_plan_carries_the_login() {
+        let secret = hex_secret();
+        let plan = db_with_ui(ui(Some(&secret), None, None))
+            .unwrap()
+            .serve_plan(Mode::Serve)
+            .unwrap();
+        let ServePlan::DatabaseTokens { login, .. } = plan else {
+            panic!("expected per-token spaces")
+        };
+        assert!(login.is_some());
+        // the single token counts as a token
+        let plan = resolve_backend(Raw {
+            ui: ui(Some(&secret), None, None),
+            ..db_raw(None, Some("legacy"), Some("alpha"))
+        })
+        .unwrap()
+        .serve_plan(Mode::Serve)
+        .unwrap();
+        let ServePlan::DatabaseTokens { login, .. } = plan else {
+            panic!("expected per-token spaces")
+        };
+        assert!(login.is_some());
+        let text = format!("alice:{}", hex_of("a"));
+        let plan = resolve_backend(Raw {
+            ui: ui(Some(&secret), None, None),
+            ..remote_raw(Some(&text), None)
+        })
+        .unwrap()
+        .serve_plan(Mode::Serve)
+        .unwrap();
+        let ServePlan::Remote { login, .. } = plan else {
+            panic!("expected a remote plan")
+        };
+        assert!(login.is_some());
+        // the secret is not in Debug
+        assert!(!format!("{login:?}").contains("5a5a"));
     }
 
     #[test]
