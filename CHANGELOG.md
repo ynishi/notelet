@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows Keep
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/ynishi/notelet/compare/v0.9.0...v0.10.0) - 2026-11-29
+
+### Added
+
+- sign a phone in to the browser view with a QR code and a signed cookie
+
 ## [0.9.0](https://github.com/ynishi/notelet/compare/v0.8.2...v0.9.0) - 2026-11-28
 
 ### Added
