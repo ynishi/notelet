@@ -1131,7 +1131,7 @@ pub async fn run_http(access: Access, cfg: Config) -> anyhow::Result<()> {
         bind = %cfg.bind,
         auth = if access.is_authenticated() { "bearer" } else { "none (loopback)" },
         tokens = match &access {
-            Access::Tokens(resolver) => resolver.len(),
+            Access::Tokens { resolver, .. } => resolver.len(),
             Access::Open(_) => 0,
         },
         "serving notelet MCP at /mcp, read-only view at /ui/s/<space>/"
@@ -1168,7 +1168,9 @@ pub(crate) fn build_router(access: &Access, cfg: &Config) -> axum::Router {
     );
 
     let mut mcp_router = axum::Router::new().nest_service("/mcp", mcp);
-    if let Access::Tokens(resolver) = access {
+    // `/mcp` takes the bearer token only: the view's cookie (`login`) is not
+    // a credential here
+    if let Access::Tokens { resolver, .. } = access {
         let resolver = Arc::clone(resolver);
         mcp_router = mcp_router.layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
@@ -2062,7 +2064,10 @@ mod boundary_tests {
             ));
         }
         let resolver = Resolver::open(table, &spaces).await.unwrap();
-        let access = Access::Tokens(Arc::new(resolver));
+        let access = Access::Tokens {
+            resolver: Arc::new(resolver),
+            login: None,
+        };
         (build_router(&access, &config()), spaces)
     }
 

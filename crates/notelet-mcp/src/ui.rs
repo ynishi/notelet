@@ -21,15 +21,20 @@
 //! | `/ui/s/<space>/tree/{prefix}` | one page (100) of `list(prefix)`: path, size in bytes, updated_at; the prefixes directly below; `?cursor=` for the next page |
 //! | `/ui/s/<space>/note/{path}` | the note's body, with version, updated_at and size, and the whole-note reference `notelet:<path>@v<version>`. A path whose last segment has no `.`, or whose extension is `md` / `markdown` / `mdx` (ASCII case-insensitive), is rendered from Markdown (see [`crate::render`]) with, per heading, an `id`, a `¶` link and the section reference (below); any other note is shown as code: one `<pre class="code">` with a numbered line per source line (`id="L<n>"`, line numbers drawn by CSS) and no section references |
 //! | `/ui/s/<space>/search?q=&prefix=` | up to three groups, in order. **Prefix match**: note paths whose part after `prefix` starts with `q` (ASCII case-insensitive), each cut to its minimal match (the path up to the end of the segment holding the end of the match, with the trailing `/` when that is not the whole path), so `alc/x.md` and `alc/y.md` give one row `alc/`. **Path match**: paths whose part after `prefix` contains `q` but does not start with it (matching is on the part of the path after `prefix`, which is added back to each row), cut the same way at the first occurrence (`projects/alc/journal.md` gives `projects/alc/`). A cut ending in `/` links to the tree page, a whole path to the note page; rows are deduplicated and sorted. Both come from a bounded scan of `list(prefix)` that shares [`SCAN_PAGES`] with the prefix scan (the truncation notice is shown when it stops early), and only on the first page: a `cursor` page shows only the third group. **Notes**: `search(q, prefix)` hits (path or body) with snippets and the `next` link. An empty group is not shown; `No match.` appears only when all three are empty. A leading `/` of `prefix` is stripped before any use. An empty `q` with a non-empty `prefix` answers `303 See Other` to the tree page of `<prefix>` (an invalid prefix gets the error page); both empty shows only the form |
+//! | `/ui/s/<space>/phone` | only with a login secret (below), and only for a request that came in with HTTP Basic: a page with a QR code and, as text, the URL it holds, `https://<Host>/ui/login?code=<code>`, to sign a phone in |
+//! | `/ui/login?code=` | only with a login secret: exchanges a login code for a session cookie and answers `303 See Other` to `/ui/s/<space>/` (below) |
 //!
 //! # Access
 //!
-//! When tokens are configured, every `/ui` request needs HTTP Basic with any
-//! listed token as the password (any user name; the same table as `/mcp`, see
-//! [`crate::auth`]). **Which token was used decides the space**: the token
-//! resolves to its space ([`crate::auth::Resolver::resolve`], the same
-//! function the `/mcp` door uses), and the URL's space must be that space.
-//! Otherwise the answer is `401` with
+//! When tokens are configured, every `/ui` request needs credentials, in one
+//! of two forms: HTTP Basic with any listed token as the password (any user
+//! name; the same table as `/mcp`, see [`crate::auth`]), or, when the operator
+//! set a login secret (`NOTELET_UI_SECRET`, see [`crate::config`]), a signed
+//! session cookie (below). **Which token was used decides the space**: the
+//! token resolves to its space ([`crate::auth::Resolver::resolve`] for a
+//! password, [`crate::auth::Resolver::resolve_digest`] for the digest a cookie
+//! names, the same lookup the `/mcp` door ends with), and the URL's space must
+//! be that space. Otherwise the answer is `401` with
 //! `WWW-Authenticate: Basic realm="notelet/<space>", charset="UTF-8"`, `<space>`
 //! being the space the URL names (just `realm="notelet"` when the URL names
 //! none, or a string that is not a space name). Because the realm follows the
@@ -63,6 +68,57 @@
 //! naming another space is `404` there (there is no secret to protect), and
 //! the old URLs redirect to the fixed space.
 //!
+//! # Signing a phone in
+//!
+//! Without a login secret nothing in this section exists: `/ui/s/<space>/phone`
+//! and `/ui/login` are `404`, a cookie is not looked at, and Basic is asked
+//! for as above. (Access without tokens cannot have a secret: see
+//! [`crate::auth::Access`].) With one, the rules of [`crate::ui_login`] apply:
+//!
+//! 1. A screen that is signed in with **Basic** opens `/ui/s/<space>/phone`.
+//!    It shows a login code for the token it used, as a QR code and as the
+//!    URL in text. The URL is `https://<Host>/ui/login?code=...`: the scheme is
+//!    always `https`, because the cookie is `Secure` and a browser keeps such a
+//!    cookie only from an https page (a hosted instance is behind a TLS
+//!    proxy; a loopback `http` bind cannot be signed in this way). A request
+//!    that came in with a **cookie** gets `401` here: if a session could issue
+//!    codes it could renew itself without end and the absolute lifetime would
+//!    mean nothing.
+//! 2. The phone opens the URL. `/ui/login` needs no credentials, only a code
+//!    that is genuine, not expired and for a token that is still listed. It
+//!    answers `303 See Other` to `/ui/s/<space>/` (a URL without the code) with
+//!    a `Set-Cookie`, or `401` with the same Basic challenge as everywhere in
+//!    this view. **Both answers carry `Referrer-Policy: no-referrer` and
+//!    `Cache-Control: no-store`**, so the URL with the code is not passed on
+//!    or kept.
+//! 3. The cookie is `__Secure-notelet-ui`, `Path=/ui/s/<space>`, `HttpOnly`,
+//!    `Secure`, `SameSite=Lax` and a `Max-Age` ([`session_cookie`] is the one
+//!    place its attributes are written). The name says by itself that the
+//!    browser must refuse it over http; the path keeps it to one space (so
+//!    `__Host-`, which needs `Path=/`, cannot be used). `Lax`, not `Strict`: a
+//!    `Strict` cookie is not sent on the request that follows a redirect from
+//!    another site, which is how a link from a chat reaches the page. If the
+//!    view ever gets a route that writes, this is to be revisited.
+//!
+//! The order in the gate is fixed. **If a request has an `Authorization`
+//! header it is decided by Basic alone** (a cookie next to a wrong password
+//! does not help); without one, by the cookie: signature and time
+//! ([`crate::ui_login::UiLogin::verify_session`]), then the token must still
+//! be listed, then the URL's space must be the token's, and only a request that
+//! passed all three can get a fresh `Set-Cookie` (a session in its second half
+//! is extended with the response, never past the absolute limit, and not on a
+//! `401` that a handler gives, such as `/phone` asked by a session). When the
+//! request carries several cookies of that name, the first that passes the
+//! first two checks is used, so a stale or planted one does not shut out a
+//! good one. **Every
+//! refusal, whatever the reason, is the same `401` as a bad password**, with
+//! the same realm, and carries no `Set-Cookie`, so an answer does not say
+//! whether a cookie was forged, expired, for a removed token or for another
+//! space.
+//!
+//! The time comes from a clock that the router is built with (the system
+//! clock in the server); this is the only place the login reads it.
+//!
 //! References: so a reader can tell an agent which part of which version they
 //! mean, the note page shows `notelet:<path>@v<version>` at the top and, next
 //! to each heading, `notelet:<path>@v<version>#L<first>-L<last> "<heading
@@ -85,10 +141,15 @@
 //! be incomplete.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use axum::{
-    extract::{FromRequestParts, Path, Query, Request},
-    http::{header, request::Parts, HeaderValue, Method, StatusCode, Uri},
+    extract::{rejection::QueryRejection, FromRequestParts, Path, Query, Request, State},
+    http::{
+        header::{self, InvalidHeaderValue},
+        request::Parts,
+        HeaderMap, HeaderValue, Method, StatusCode, Uri,
+    },
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
     routing::get,
@@ -98,8 +159,24 @@ use notelet_core::domain::validate_prefix;
 use notelet_core::{CoreError, NoteService, Space, SpaceName};
 use serde::Deserialize;
 
-use crate::auth::{basic_token, Access, Binding};
-use crate::render::{escape, is_markdown_path, note_code, note_markdown, note_ref, query_value};
+use crate::auth::{basic_token, digest, Access, Binding, Bound, Resolver, TokenDigest};
+use crate::render::{
+    escape, is_markdown_path, note_code, note_markdown, note_ref, qr_svg, query_value, QrError,
+};
+use crate::ui_login::{IssuedSession, Renewal, UiLogin, UnixTime};
+
+/// The name of the session cookie. `__Secure-` makes a browser refuse to
+/// store it unless it is set over https with `Secure`.
+const SESSION_COOKIE: &str = "__Secure-notelet-ui";
+
+/// Where the router reads the time from: the system clock in the server, a
+/// value in a test.
+pub(crate) type Clock = Arc<dyn Fn() -> UnixTime + Send + Sync>;
+
+/// The system clock.
+fn system_clock() -> UnixTime {
+    UnixTime::from_secs(chrono::Utc::now().timestamp())
+}
 
 /// Prefixes always offered on `/ui/`, whether or not anything is under them
 /// yet (the path convention from `notelet_core`).
@@ -118,6 +195,42 @@ const PAGE: u32 = 100;
 #[derive(Clone)]
 struct Ui {
     binding: Binding,
+    /// What `/phone` and `/ui/login` need: present only when the access has
+    /// tokens and a login secret.
+    door: Option<Door>,
+}
+
+/// The browser login of an [`Access::Tokens`] that has a secret: the codec
+/// and policy, the table to look a digest up in, and the clock.
+#[derive(Clone)]
+struct Door {
+    login: UiLogin,
+    resolver: Arc<Resolver>,
+    clock: Clock,
+}
+
+/// How the gate let this request in, and with which token. Put on the request
+/// next to the [`Bound`] (only when the access has tokens); the one handler
+/// that cares is [`phone`].
+#[derive(Clone)]
+enum Authenticated {
+    /// HTTP Basic with the listed token whose digest this is.
+    Basic { digest: TokenDigest },
+    /// A session cookie for the token whose digest this is; `started_at` is
+    /// the first login it descends from.
+    Session {
+        digest: TokenDigest,
+        started_at: UnixTime,
+    },
+}
+
+impl Authenticated {
+    /// The digest of the token the request came in with, either way.
+    fn digest(&self) -> &TokenDigest {
+        match self {
+            Self::Basic { digest } | Self::Session { digest, .. } => digest,
+        }
+    }
 }
 
 /// What one request of the view may use: the name of its space, the base of
@@ -163,16 +276,37 @@ impl FromRequestParts<Ui> for Scope {
     }
 }
 
-/// The `/ui` routes, with the gate in front: Basic auth that resolves the
-/// token to its space when `access` has tokens, a loopback-`Host` check when
-/// it has none. Merge it into the HTTP router; it owns its full paths.
+/// The `/ui` routes, with the gate in front: Basic auth (or a session cookie,
+/// when `access` has a login secret) that resolves the token to its space when
+/// `access` has tokens, a loopback-`Host` check when it has none. Merge it into
+/// the HTTP router; it owns its full paths. Reads the system clock.
 pub fn router(access: Access) -> Router {
+    router_with_clock(access, Arc::new(system_clock))
+}
+
+/// [`router`] with the clock it reads given, so that a test can fix and move
+/// the time.
+pub(crate) fn router_with_clock(access: Access, clock: Clock) -> Router {
+    let door = match &access {
+        Access::Tokens {
+            resolver,
+            login: Some(login),
+        } => Some(Door {
+            login: login.clone(),
+            resolver: Arc::clone(resolver),
+            clock,
+        }),
+        _ => None,
+    };
+    let gate_door = door.clone();
     Router::new()
         .route("/ui/s/{space}", get(index))
         .route("/ui/s/{space}/", get(index))
         .route("/ui/s/{space}/tree/{*prefix}", get(tree))
         .route("/ui/s/{space}/note/{*path}", get(note))
         .route("/ui/s/{space}/search", get(search))
+        .route("/ui/s/{space}/phone", get(phone))
+        .route("/ui/login", get(login))
         // the URLs of earlier versions: the gate answers them with a
         // redirect, so these handlers are not reached
         .route("/ui", get(moved))
@@ -182,11 +316,13 @@ pub fn router(access: Access) -> Router {
         .route("/ui/search", get(moved))
         .with_state(Ui {
             binding: access.binding(),
+            door,
         })
         .layer(axum::middleware::from_fn(
             move |req: Request, next: Next| {
                 let access = access.clone();
-                async move { gate(access, req, next).await }
+                let door = gate_door.clone();
+                async move { gate(access, door, req, next).await }
             },
         ))
 }
@@ -202,17 +338,24 @@ async fn moved() -> Response {
         .into_response()
 }
 
-/// Which page a request asks for: one in a space, or one of the old URLs.
+/// Which page a request asks for: one in a space, one of the old URLs, or the
+/// login.
 enum Target {
     /// `/ui/s/<space>...`: the segment as written in the URL (not yet
     /// checked against anything).
     Scoped(String),
+    /// `/ui/login`: the one URL that is not behind a credential, because the
+    /// code in its query is the credential.
+    Login,
     /// `/ui`, `/ui/`, `/ui/tree/..`, `/ui/note/..`, `/ui/search`.
     Legacy,
 }
 
 impl Target {
     fn of(uri: &Uri) -> Self {
+        if uri.path() == "/ui/login" {
+            return Self::Login;
+        }
         match uri.path().strip_prefix("/ui/s/") {
             Some(rest) => Self::Scoped(rest.split('/').next().unwrap_or_default().to_string()),
             None => Self::Legacy,
@@ -220,28 +363,109 @@ impl Target {
     }
 }
 
-/// The one door of the view. In order: (1) without tokens, only a loopback
-/// `Host`; with tokens, a Basic password that [`crate::auth::Resolver`]
-/// resolves to a [`crate::auth::Bound`] (else `401`); (2) an old URL is
-/// redirected to the same page in that space; (3) the URL's space must be the
-/// space of the token (else the same `401` as a bad token, so that nothing
-/// says whether the space exists), and the resolved value goes on the request
-/// for the handlers.
-async fn gate(access: Access, mut req: Request, next: Next) -> Response {
+/// How a request that needs a token got in, as decided by [`enter`].
+struct Entered {
+    bound: Bound,
+    how: Authenticated,
+    /// A fresh cookie to set with the response, if the session is to be
+    /// extended. Set only after the request has passed every check.
+    reissue: Option<IssuedSession>,
+}
+
+/// Credentials of a request to an access with tokens, in the order the module
+/// doc gives: **an `Authorization` header decides alone** (Basic, or nothing
+/// if it is not a listed token's); without one, a session cookie, if the
+/// access has a login ([`Door`]). `None` is a refusal whatever the reason; the
+/// reason is only logged. The token of a cookie must still be in the table.
+fn enter(resolver: &Resolver, door: Option<&Door>, headers: &HeaderMap) -> Option<Entered> {
+    if headers.contains_key(header::AUTHORIZATION) {
+        let d = digest(&basic_token(headers)?);
+        let bound = resolver.resolve_digest(&d)?.clone();
+        return Some(Entered {
+            bound,
+            how: Authenticated::Basic { digest: d },
+            reissue: None,
+        });
+    }
+    let door = door?;
+    let now = (door.clock)();
+    // a browser can send several cookies of this name (one per matching
+    // path, or one a sibling domain set): the first that passes is used, so
+    // a stale or planted one ahead of it does not lock the phone out
+    let (session, bound) = cookie_values(headers, SESSION_COOKIE).find_map(|cookie| {
+        let session = match door.login.verify_session(cookie, now) {
+            Ok(session) => session,
+            Err(reason) => {
+                tracing::debug!(%reason, "ui request: the session cookie was refused");
+                return None;
+            }
+        };
+        let Some(bound) = resolver.resolve_digest(&session.digest) else {
+            tracing::debug!("ui request: the session names a token that is no longer listed");
+            return None;
+        };
+        Some((session, bound))
+    })?;
+    Some(Entered {
+        bound: bound.clone(),
+        how: Authenticated::Session {
+            digest: session.digest,
+            started_at: session.started_at,
+        },
+        reissue: match session.renewal {
+            Renewal::Keep => None,
+            Renewal::Reissue(issued) => Some(issued),
+        },
+    })
+}
+
+/// Every value of the cookie called `name`, in the order of the `Cookie`
+/// header(s).
+fn cookie_values<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        // `to_str` fails on bytes outside visible ASCII. Every cookie this
+        // view sets is hex and `.`, so such a header line holds none of ours:
+        // it is skipped like a cookie that is not there (the request gets the
+        // same 401), and does not hide the other `Cookie` lines.
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .filter(move |(k, _)| *k == name)
+        .map(|(_, v)| v)
+}
+
+/// The one door of the view. In order: (0) `/ui/login` goes to its handler
+/// without credentials when the access has a login, and is `404` when it has
+/// none; (1) without tokens, only a loopback `Host`; with tokens, a Basic
+/// password or a session cookie ([`enter`]) that resolves to a
+/// [`crate::auth::Bound`] (else `401`); (2) an old URL is redirected to the
+/// same page in that space; (3) the URL's space must be the space of the token
+/// (else the same `401` as a bad token, so that nothing says whether the space
+/// exists), and the resolved value goes on the request for the handlers,
+/// together with how the request got in ([`Authenticated`]). Only a request
+/// that passed (3) gets a fresh cookie when its session is extended.
+async fn gate(access: Access, door: Option<Door>, mut req: Request, next: Next) -> Response {
     let target = Target::of(req.uri());
-    let bound = match &access {
+    if matches!(target, Target::Login) {
+        // the code in the query is the credential; the handler checks it
+        return match door {
+            Some(_) => next.run(req).await,
+            None => (StatusCode::NOT_FOUND, "not found").into_response(),
+        };
+    }
+    let (bound, entered) = match &access {
         Access::Open(bound) => {
             if !host_is_loopback(&req) {
                 return (StatusCode::FORBIDDEN, "forbidden: host not allowed").into_response();
             }
-            bound.clone()
+            (bound.clone(), None)
         }
-        Access::Tokens(resolver) => {
-            match basic_token(req.headers()).and_then(|token| resolver.resolve(&token)) {
-                Some(bound) => bound.clone(),
-                None => return unauthorized(&target),
-            }
-        }
+        Access::Tokens { resolver, .. } => match enter(resolver, door.as_ref(), req.headers()) {
+            Some(entered) => (entered.bound.clone(), Some(entered)),
+            None => return unauthorized(&target),
+        },
     };
     // The space is asked here, once per request, and left on the request: a
     // space that is held (a database's) costs nothing, one on another notelet
@@ -264,13 +488,70 @@ async fn gate(access: Access, mut req: Request, next: Next) -> Response {
         Target::Scoped(seg) if *seg == name => {
             req.extensions_mut().insert(ViewSpace(space));
             req.extensions_mut().insert(bound);
-            next.run(req).await
+            let mut reissue = None;
+            if let Some(entered) = entered {
+                req.extensions_mut().insert(entered.how);
+                reissue = entered.reissue;
+            }
+            let mut response = next.run(req).await;
+            // a handler's refusal (`/phone` asked by a session) is a 401 like
+            // any other, so it carries no `Set-Cookie` either
+            if let Some(issued) = reissue.filter(|_| response.status() != StatusCode::UNAUTHORIZED)
+            {
+                extend_session(&mut response, &format!("/ui/s/{name}"), &issued);
+            }
+            response
         }
         // a space the token does not reach, or none at all: as a bad token
         Target::Scoped(_) if access.is_authenticated() => unauthorized(&target),
         // no credential here, so nothing to keep secret
         Target::Scoped(_) => (StatusCode::NOT_FOUND, "no such space").into_response(),
+        // answered before anything was resolved
+        Target::Login => unauthorized(&target),
     }
+}
+
+/// The `Set-Cookie` of a session: `__Secure-notelet-ui`, limited to the space
+/// of `base` (`/ui/s/<space>`), `HttpOnly` (no script reads it), `Secure`
+/// (https only), `SameSite=Lax` (sent when a link from another site brings the
+/// browser here, not on a form post from there; see the module doc) and a
+/// `Max-Age`. The one place these attributes are written.
+///
+/// `Err` when the text is not a valid header value. It cannot be for a value
+/// the codec made and a space name, so it is a bug if it happens: `/ui/login`
+/// answers it with `500` (no cookie, no redirect), and an extension
+/// ([`extend_session`]) logs it and sends the response without a `Set-Cookie`.
+fn session_cookie(base: &str, issued: &IssuedSession) -> Result<HeaderValue, InvalidHeaderValue> {
+    HeaderValue::from_str(&format!(
+        "{SESSION_COOKIE}={}; Path={base}; Max-Age={}; HttpOnly; Secure; SameSite=Lax",
+        issued.value,
+        issued.max_age.as_secs()
+    ))
+}
+
+/// Add the `Set-Cookie` of an extended session to `response`. If the cookie
+/// cannot be made the response goes out as it is (the session simply is not
+/// extended this time) and the failure is logged.
+fn extend_session(response: &mut Response, base: &str, issued: &IssuedSession) {
+    match session_cookie(base, issued) {
+        Ok(cookie) => {
+            response.headers_mut().append(header::SET_COOKIE, cookie);
+        }
+        Err(e) => tracing::error!(error = %e, "ui request: the session cookie could not be made"),
+    }
+}
+
+/// `Referrer-Policy: no-referrer` and `Cache-Control: no-store` on the answer
+/// to `/ui/login`, whatever it is: the URL carries a login code, which must
+/// not be passed on in a `Referer` or kept by a cache.
+fn no_leak(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 /// `303 See Other` to the same page in `space`, query string kept. `uri` is
@@ -349,6 +630,139 @@ pub(crate) fn loopback_host(value: &str) -> bool {
 }
 
 // --- handlers ---------------------------------------------------------------
+
+/// `Host` of the request (or the URI's authority when there is no header), if
+/// it is a plain `host[:port]` made of characters a hostname or address has.
+/// It goes into the URL of the QR code, so nothing else is accepted.
+fn request_host(req: &Request) -> Option<String> {
+    let host = match req.headers().get(header::HOST) {
+        Some(v) => v.to_str().ok(),
+        None => req.uri().authority().map(|a| a.as_str()),
+    }?;
+    let plain = !host.is_empty()
+        && host.len() <= 255
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+    plain.then(|| host.to_string())
+}
+
+/// `/ui/s/<space>/phone`: a login code for the token this request came in
+/// with, as a QR code and as text. Only for Basic: a session must not be able
+/// to make a new login (and with it a new `started_at`). `404` when the
+/// access has no login secret.
+async fn phone(State(ui): State<Ui>, scope: Scope, req: Request) -> Response {
+    let Some(door) = &ui.door else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    // a request with no `Authenticated` has no credential (the gate sets one
+    // for every request of an access with tokens): refused like any other
+    let Some(how) = req.extensions().get::<Authenticated>() else {
+        return unauthorized(&Target::Scoped(scope.name.clone()));
+    };
+    match how {
+        Authenticated::Basic { .. } => {}
+        Authenticated::Session { started_at, .. } => {
+            tracing::debug!(
+                started_at = started_at.as_secs(),
+                "ui request: a session asked for a login code"
+            );
+            return unauthorized(&Target::Scoped(scope.name.clone()));
+        }
+    }
+    let Some(host) = request_host(&req) else {
+        return (StatusCode::BAD_REQUEST, "the request has no usable Host").into_response();
+    };
+    let code = door.login.issue_code(how.digest(), (door.clock)());
+    let url = format!("https://{host}/ui/login?code={}", query_value(&code));
+    phone_page(&scope, &url, qr_svg(&url))
+}
+
+/// The page of [`phone`]. When the QR code could not be made the page is
+/// `500` (with `Cache-Control: no-store`, as every page): it says nothing
+/// about scanning and does not show the URL, because an operator who sees an
+/// error should fix it, not copy a code by hand.
+fn phone_page(scope: &Scope, url: &str, qr: Result<String, QrError>) -> Response {
+    let svg = match qr {
+        Ok(svg) => svg,
+        Err(e) => {
+            tracing::error!(error = %e, "ui request: the QR code could not be made");
+            let body = format!(
+                "<p>{}</p><h1>500</h1><p>internal error</p>",
+                home_link(scope)
+            );
+            let mut response = page(scope, "error", &body);
+            *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            return response;
+        }
+    };
+    let body = format!(
+        r#"{home}<h1>Sign in on a phone · {space}</h1><p>Scan this code with the phone. It signs the phone in to this space, and stops working after a few minutes: reload this page for a new one.</p><div class="qr">{svg}</div><p class="meta">or open this address on the phone:</p><p><code class="ref">{url}</code></p>"#,
+        home = home_link(scope),
+        space = escape(&scope.name),
+        url = escape(url),
+    );
+    page(scope, "phone", &body)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LoginQuery {
+    code: Option<String>,
+}
+
+/// `/ui/login?code=`: the code in exchange for a session cookie. Every answer
+/// carries [`no_leak`]'s headers.
+async fn login(State(ui): State<Ui>, query: Result<Query<LoginQuery>, QueryRejection>) -> Response {
+    no_leak(exchange_code(&ui, query).await)
+}
+
+async fn exchange_code(ui: &Ui, query: Result<Query<LoginQuery>, QueryRejection>) -> Response {
+    let Some(door) = &ui.door else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let Some(code) = query.ok().and_then(|Query(q)| q.code) else {
+        return unauthorized(&Target::Login);
+    };
+    let now = (door.clock)();
+    let verified = match door.login.verify_code(&code, now) {
+        Ok(verified) => verified,
+        Err(reason) => {
+            tracing::debug!(%reason, "ui login: the code was refused");
+            return unauthorized(&Target::Login);
+        }
+    };
+    let Some(bound) = door.resolver.resolve_digest(&verified.digest) else {
+        tracing::debug!("ui login: the code names a token that is no longer listed");
+        return unauthorized(&Target::Login);
+    };
+    let space = match bound.space().get().await {
+        Ok(space) => space,
+        Err(e) => {
+            tracing::error!(error = %e.chain(), "ui login: the space could not be read");
+            return (StatusCode::BAD_GATEWAY, "the store did not answer").into_response();
+        }
+    };
+    let base = format!("/ui/s/{}", space.name);
+    let issued = door.login.start_session(&verified.digest, now);
+    signed_in(&base, &issued)
+}
+
+/// The answer to a good code: `303 See Other` to `<base>/` with the session
+/// cookie. If the cookie cannot be made there is no redirect to a page that
+/// would ask for a password: it is `500` and nothing is set.
+fn signed_in(base: &str, issued: &IssuedSession) -> Response {
+    match session_cookie(base, issued) {
+        Ok(cookie) => {
+            let mut response = Redirect::to(&format!("{base}/")).into_response();
+            response.headers_mut().append(header::SET_COOKIE, cookie);
+            response
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "ui login: the session cookie could not be made");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+        }
+    }
+}
 
 async fn index(scope: Scope) -> Response {
     let scan = match children(&scope.notes, "").await {
@@ -733,6 +1147,7 @@ a{color:#0b57d0}nav{margin-bottom:.5rem}nav,.meta{color:#666;font-size:.9em}\
 table{border-collapse:collapse;width:100%}td,th{padding:.25rem .5rem;border-bottom:1px solid #ddd;text-align:left}.n{text-align:right}\
 pre{background:#f5f5f5;padding:.5rem;overflow-x:auto;white-space:pre-wrap}code{background:#f5f5f5}.ref{-webkit-user-select:all;user-select:all;font-size:.8rem;font-weight:normal}a.anchor{text-decoration:none;font-size:.8em}\
 article{border-top:1px solid #ddd;padding-top:.5rem}ul.hits{list-style:none;padding:0}form{margin:.5rem 0}\
+.qr svg{width:16rem;max-width:100%;height:auto;background:#fff}\
 pre.code{counter-reset:ln;white-space:pre}pre.code span{counter-increment:ln}pre.code span::before{content:counter(ln);display:inline-block;width:3em;margin-right:1em;text-align:right;color:#888;-webkit-user-select:none;user-select:none}\
 @media (prefers-color-scheme:dark){body{color:#e6e6e6;background:#151515}a{color:#8ab4f8}pre,code{background:#222}td,th,article{border-color:#333}}";
 
@@ -807,10 +1222,10 @@ mod tests {
             .await
             .unwrap();
         match token {
-            Some(t) => router(Access::Tokens(Arc::new(Resolver::from_bound([(
-                digest(t),
-                bound,
-            )])))),
+            Some(t) => router(Access::Tokens {
+                resolver: Arc::new(Resolver::from_bound([(digest(t), bound)])),
+                login: None,
+            }),
             None => router(Access::Open(bound)),
         }
     }
@@ -1453,7 +1868,10 @@ mod tests {
             }
         }
         let resolver = Resolver::open(table, &spaces).await.unwrap();
-        router(Access::Tokens(Arc::new(resolver)))
+        router(Access::Tokens {
+            resolver: Arc::new(resolver),
+            login: None,
+        })
     }
 
     #[tokio::test]
@@ -1640,6 +2058,7 @@ mod tests {
         // a handler reached without the gate has no space to fall back on
         let ui = Ui {
             binding: Binding::PerRequest,
+            door: None,
         };
         let (mut parts, _) = HttpRequest::builder()
             .uri("/ui/s/alpha/")
@@ -1650,6 +2069,642 @@ mod tests {
         assert_eq!(
             rejected.map(|r| r.status()),
             Some(StatusCode::INTERNAL_SERVER_ERROR)
+        );
+    }
+
+    // --- signing a phone in -----------------------------------------------------
+
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use crate::ui_login::{SessionPolicy, UiSecret};
+    use hmac::{Hmac, Mac};
+
+    const START: i64 = 2_000_000;
+    const DAY: i64 = 86_400;
+
+    /// A secret and policy made for the tests (throwaway values).
+    fn login_with(secret_byte: &str) -> UiLogin {
+        UiLogin::new(
+            UiSecret::from_hex(&secret_byte.repeat(32)).unwrap(),
+            SessionPolicy::new(7, 30).unwrap(),
+        )
+    }
+
+    fn the_login() -> UiLogin {
+        login_with("3c")
+    }
+
+    fn clock_at(time: &Arc<AtomicI64>) -> Clock {
+        let time = Arc::clone(time);
+        Arc::new(move || UnixTime::from_secs(time.load(Ordering::SeqCst)))
+    }
+
+    fn set_time(time: &Arc<AtomicI64>, secs: i64) {
+        time.store(secs, Ordering::SeqCst);
+    }
+
+    fn new_time() -> Arc<AtomicI64> {
+        Arc::new(AtomicI64::new(START))
+    }
+
+    /// `alpha` (`token-a`) and `beta` (`token-b`), as a database with two
+    /// spaces, behind a router with this login and clock.
+    async fn login_world(login: Option<UiLogin>, time: &Arc<AtomicI64>) -> Router {
+        let spaces = SpaceService::new(Arc::new(MemorySpaces::default()));
+        let mut table = TokenTable::default();
+        for (token, space) in [("token-a", "alpha"), ("token-b", "beta")] {
+            let name = SpaceName::parse(space).unwrap();
+            spaces.create(&name).await.unwrap();
+            table.insert(
+                digest(token),
+                crate::auth::Grant::for_test(name, Actor::new("t")),
+            );
+        }
+        let resolver = Resolver::open(table, &spaces).await.unwrap();
+        router_with_clock(
+            Access::Tokens {
+                resolver: Arc::new(resolver),
+                login,
+            },
+            clock_at(time),
+        )
+    }
+
+    struct Answer {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: String,
+    }
+
+    impl Answer {
+        fn header(&self, name: header::HeaderName) -> Option<&str> {
+            self.headers.get(name).and_then(|v| v.to_str().ok())
+        }
+
+        fn set_cookies(&self) -> Vec<String> {
+            self.headers
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect()
+        }
+    }
+
+    async fn send(app: &Router, uri: &str, headers: &[(&str, &str)]) -> Answer {
+        let mut req = HttpRequest::builder()
+            .uri(uri)
+            .header(header::HOST, "notes.invalid");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let resp = app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let (parts, body) = resp.into_parts();
+        let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+        Answer {
+            status: parts.status,
+            headers: parts.headers,
+            body: String::from_utf8(bytes.to_vec()).unwrap(),
+        }
+    }
+
+    /// The login code in the page of `/phone`.
+    fn code_of(page: &str) -> String {
+        let at = page.find("login?code=").expect("the page shows the URL") + "login?code=".len();
+        page[at..].chars().take_while(|c| *c != '<').collect()
+    }
+
+    /// `name=value` of a `Set-Cookie`.
+    fn pair_of(set_cookie: &str) -> String {
+        set_cookie.split(';').next().unwrap().to_string()
+    }
+
+    /// Open `/phone` with Basic and use the code: the cookie pair the phone
+    /// would send back for `space`.
+    async fn sign_in(app: &Router, token: &str, space: &str) -> String {
+        let basic = basic(token);
+        let phone = send(
+            app,
+            &format!("/ui/s/{space}/phone"),
+            &[("authorization", &basic)],
+        )
+        .await;
+        assert_eq!(phone.status, StatusCode::OK, "{}", phone.body);
+        let done = send(
+            app,
+            &format!("/ui/login?code={}", code_of(&phone.body)),
+            &[],
+        )
+        .await;
+        assert_eq!(done.status, StatusCode::SEE_OTHER);
+        pair_of(&done.set_cookies()[0])
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A session value for `digest`, signed with `key` instead of the secret.
+    fn session_signed_with(key: &[u8], digest: &TokenDigest, now: i64) -> String {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(digest);
+        payload.extend_from_slice(&now.to_be_bytes());
+        payload.extend_from_slice(&(now + DAY).to_be_bytes());
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key).unwrap();
+        mac.update(b"notelet-ui-session-v1\0");
+        mac.update(&payload);
+        format!("{}.{}", hex(&payload), hex(&mac.finalize().into_bytes()))
+    }
+
+    fn cookie_header(pair: &str) -> [(&str, &str); 1] {
+        [("cookie", pair)]
+    }
+
+    // R7, R9: every refusal is the answer a missing password gets.
+    #[tokio::test]
+    async fn every_refused_cookie_is_the_same_401_without_set_cookie() {
+        let time = new_time();
+        let app = login_world(Some(the_login()), &time).await;
+        let uri = "/ui/s/alpha/";
+        let baseline = send(&app, uri, &[]).await;
+        assert_eq!(baseline.status, StatusCode::UNAUTHORIZED);
+        let challenge = baseline
+            .header(header::WWW_AUTHENTICATE)
+            .unwrap()
+            .to_string();
+        assert_eq!(challenge, r#"Basic realm="notelet/alpha", charset="UTF-8""#);
+
+        let good_b = sign_in(&app, "token-b", "beta").await;
+        let expired = sign_in(&app, "token-a", "alpha").await;
+        let now = START;
+        let forged_with_digest = format!(
+            "{SESSION_COOKIE}={}",
+            session_signed_with(&digest("token-a"), &digest("token-a"), now)
+        );
+        // correctly signed, for a token that is not in the table
+        let removed = format!(
+            "{SESSION_COOKIE}={}",
+            the_login()
+                .start_session(&digest("removed-token"), UnixTime::from_secs(now))
+                .value
+        );
+        let other_secret = format!(
+            "{SESSION_COOKIE}={}",
+            login_with("7e")
+                .start_session(&digest("token-a"), UnixTime::from_secs(now))
+                .value
+        );
+        // a code is not a session
+        let code_as_cookie = format!(
+            "{SESSION_COOKIE}={}",
+            the_login().issue_code(&digest("token-a"), UnixTime::from_secs(now))
+        );
+        let mut cases = vec![
+            ("forged with the digest as key", forged_with_digest),
+            ("a token that was removed", removed),
+            ("another secret", other_secret),
+            ("a code", code_as_cookie),
+            ("another space's session", good_b),
+            ("garbage", format!("{SESSION_COOKIE}=not-a-session")),
+            ("empty", format!("{SESSION_COOKIE}=")),
+            ("another name", "other=1".to_string()),
+        ];
+        // past its end
+        set_time(&time, START + 8 * DAY);
+        cases.push(("expired", expired));
+        for (what, pair) in &cases {
+            let a = send(&app, uri, &cookie_header(pair)).await;
+            assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{what}");
+            assert_eq!(
+                a.header(header::WWW_AUTHENTICATE),
+                Some(&*challenge),
+                "{what}"
+            );
+            assert_eq!(a.body, baseline.body, "{what}");
+            assert!(a.set_cookies().is_empty(), "{what}");
+        }
+    }
+
+    // R10, R11: what `/ui/login` answers, and the attributes of the cookie.
+    #[tokio::test]
+    async fn a_code_is_exchanged_for_a_cookie_with_every_attribute() {
+        let time = new_time();
+        let app = login_world(Some(the_login()), &time).await;
+        for (token, space) in [("token-a", "alpha"), ("token-b", "beta")] {
+            let basic = basic(token);
+            let phone = send(
+                &app,
+                &format!("/ui/s/{space}/phone"),
+                &[("authorization", &basic)],
+            )
+            .await;
+            let code = code_of(&phone.body);
+            let done = send(&app, &format!("/ui/login?code={code}"), &[]).await;
+            assert_eq!(done.status, StatusCode::SEE_OTHER);
+            // to a URL without the code
+            assert_eq!(
+                done.header(header::LOCATION),
+                Some(format!("/ui/s/{space}/").as_str())
+            );
+            assert_eq!(done.header(header::REFERRER_POLICY), Some("no-referrer"));
+            assert_eq!(done.header(header::CACHE_CONTROL), Some("no-store"));
+            let cookies = done.set_cookies();
+            assert_eq!(cookies.len(), 1);
+            let parts: Vec<&str> = cookies[0].split("; ").collect();
+            assert!(parts[0].starts_with("__Secure-notelet-ui="), "{cookies:?}");
+            assert_eq!(
+                &parts[1..],
+                [
+                    format!("Path=/ui/s/{space}").as_str(),
+                    "Max-Age=604800",
+                    "HttpOnly",
+                    "Secure",
+                    "SameSite=Lax"
+                ],
+                "{cookies:?}"
+            );
+            // the cookie opens that space's pages, and nothing is renewed yet
+            let page = send(
+                &app,
+                &format!("/ui/s/{space}/"),
+                &cookie_header(&pair_of(&cookies[0])),
+            )
+            .await;
+            assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+            assert!(page.set_cookies().is_empty());
+        }
+    }
+
+    // R11: the failure carries the same headers, and R9 the same 401.
+    #[tokio::test]
+    async fn a_refused_login_is_a_401_with_the_no_leak_headers() {
+        let time = new_time();
+        let app = login_world(Some(the_login()), &time).await;
+        let now = UnixTime::from_secs(START);
+        let expired_code = the_login().issue_code(&digest("token-a"), now);
+        set_time(&time, START + 300);
+        let removed =
+            the_login().issue_code(&digest("removed-token"), UnixTime::from_secs(START + 300));
+        let as_session = the_login()
+            .start_session(&digest("token-a"), UnixTime::from_secs(START + 300))
+            .value;
+        let altered = {
+            let good = the_login().issue_code(&digest("token-a"), UnixTime::from_secs(START + 300));
+            let (payload, mac) = good.split_once('.').unwrap();
+            let flipped = if mac.starts_with('0') { '1' } else { '0' };
+            format!("{payload}.{flipped}{}", &mac[1..])
+        };
+        let uris = [
+            "/ui/login".to_string(),
+            "/ui/login?code=".to_string(),
+            "/ui/login?code=nonsense".to_string(),
+            format!("/ui/login?code={expired_code}"),
+            format!("/ui/login?code={removed}"),
+            format!("/ui/login?code={as_session}"),
+            format!("/ui/login?code={altered}"),
+        ];
+        for uri in uris {
+            let a = send(&app, &uri, &[]).await;
+            assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{uri}");
+            assert_eq!(
+                a.header(header::WWW_AUTHENTICATE),
+                Some(r#"Basic realm="notelet", charset="UTF-8""#),
+                "{uri}"
+            );
+            assert_eq!(
+                a.header(header::REFERRER_POLICY),
+                Some("no-referrer"),
+                "{uri}"
+            );
+            assert_eq!(a.header(header::CACHE_CONTROL), Some("no-store"), "{uri}");
+            assert!(a.set_cookies().is_empty(), "{uri}");
+        }
+    }
+
+    // R2 through the router: 299 seconds works, 300 does not.
+    #[tokio::test]
+    async fn a_code_works_for_300_seconds() {
+        let time = new_time();
+        let app = login_world(Some(the_login()), &time).await;
+        let basic = basic("token-a");
+        let phone = send(&app, "/ui/s/alpha/phone", &[("authorization", &basic)]).await;
+        let code = code_of(&phone.body);
+        set_time(&time, START + 299);
+        let ok = send(&app, &format!("/ui/login?code={code}"), &[]).await;
+        assert_eq!(ok.status, StatusCode::SEE_OTHER);
+        set_time(&time, START + 300);
+        let late = send(&app, &format!("/ui/login?code={code}"), &[]).await;
+        assert_eq!(late.status, StatusCode::UNAUTHORIZED);
+    }
+
+    // R13
+    #[tokio::test]
+    async fn the_phone_page_shows_a_qr_code_and_an_https_url_to_basic_only() {
+        let time = new_time();
+        let app = login_world(Some(the_login()), &time).await;
+        let basic_a = basic("token-a");
+        let page = send(&app, "/ui/s/alpha/phone", &[("authorization", &basic_a)]).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        assert!(page.body.contains("<svg"), "{}", page.body);
+        assert!(
+            page.body.contains("https://notes.invalid/ui/login?code="),
+            "{}",
+            page.body
+        );
+        assert!(!page.body.contains("<script"), "{}", page.body);
+        assert_eq!(page.header(header::CACHE_CONTROL), Some("no-store"));
+        assert_eq!(
+            page.header(header::CONTENT_SECURITY_POLICY),
+            Some("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        );
+
+        // a phone that came in by cookie cannot make the next code
+        let cookie = sign_in(&app, "token-a", "alpha").await;
+        let by_cookie = send(&app, "/ui/s/alpha/phone", &cookie_header(&cookie)).await;
+        assert_eq!(by_cookie.status, StatusCode::UNAUTHORIZED);
+        assert!(!by_cookie.body.contains("login?code="));
+        assert!(by_cookie.set_cookies().is_empty());
+        // and nobody at all gets none
+        let nobody = send(&app, "/ui/s/alpha/phone", &[]).await;
+        assert_eq!(nobody.status, StatusCode::UNAUTHORIZED);
+        // another space's token gets the 401 of any other page
+        let other = send(
+            &app,
+            "/ui/s/alpha/phone",
+            &[("authorization", &basic("token-b"))],
+        )
+        .await;
+        assert_eq!(other.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_phone_page_refuses_a_host_that_is_not_a_plain_host() {
+        let time = new_time();
+        let app = login_world(Some(the_login()), &time).await;
+        let basic = basic("token-a");
+        for host in ["a\"><script>x</script>", "a b/c", "a@b"] {
+            let req = HttpRequest::builder()
+                .uri("/ui/s/alpha/phone")
+                .header(header::HOST, host)
+                .header(header::AUTHORIZATION, &basic)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{host}");
+        }
+    }
+
+    // R14
+    #[tokio::test]
+    async fn an_authorization_header_decides_alone() {
+        let time = new_time();
+        let app = login_world(Some(the_login()), &time).await;
+        let cookie = sign_in(&app, "token-a", "alpha").await;
+        let wrong_basic = basic("wrong");
+        let right_basic = basic("token-a");
+        // a good cookie does not rescue a wrong password
+        let a = send(
+            &app,
+            "/ui/s/alpha/",
+            &[("cookie", &cookie), ("authorization", &wrong_basic)],
+        )
+        .await;
+        assert_eq!(a.status, StatusCode::UNAUTHORIZED);
+        assert!(a.set_cookies().is_empty());
+        // a bad cookie does not spoil a right one
+        let bad_cookie = format!("{SESSION_COOKIE}=nonsense");
+        let b = send(
+            &app,
+            "/ui/s/alpha/",
+            &[("cookie", &bad_cookie), ("authorization", &right_basic)],
+        )
+        .await;
+        assert_eq!(b.status, StatusCode::OK);
+        // an Authorization that is not Basic counts as present, and fails
+        let bearer = send(
+            &app,
+            "/ui/s/alpha/",
+            &[("cookie", &cookie), ("authorization", "Bearer token-a")],
+        )
+        .await;
+        assert_eq!(bearer.status, StatusCode::UNAUTHORIZED);
+    }
+
+    // R5 through the router: extended in the second half, with the same start.
+    #[tokio::test]
+    async fn a_session_in_its_second_half_gets_a_fresh_cookie() {
+        let time = new_time();
+        let app = login_world(Some(the_login()), &time).await;
+        let cookie = sign_in(&app, "token-a", "alpha").await;
+        // 3 days in: more than half is left
+        set_time(&time, START + 3 * DAY);
+        let early = send(&app, "/ui/s/alpha/", &cookie_header(&cookie)).await;
+        assert_eq!(early.status, StatusCode::OK);
+        assert!(early.set_cookies().is_empty());
+        // 4 days in: less than half, so the response carries a new cookie
+        set_time(&time, START + 4 * DAY);
+        let late = send(&app, "/ui/s/alpha/", &cookie_header(&cookie)).await;
+        assert_eq!(late.status, StatusCode::OK);
+        let renewed = late.set_cookies();
+        assert_eq!(renewed.len(), 1, "{renewed:?}");
+        assert!(renewed[0].contains("Path=/ui/s/alpha;"), "{renewed:?}");
+        assert!(renewed[0].contains("Max-Age=604800"), "{renewed:?}");
+        assert!(
+            renewed[0].contains("HttpOnly; Secure; SameSite=Lax"),
+            "{renewed:?}"
+        );
+        // the old one ends at day 7; the new one carries on past it
+        let fresh = pair_of(&renewed[0]);
+        set_time(&time, START + 9 * DAY);
+        assert_eq!(
+            send(&app, "/ui/s/alpha/", &cookie_header(&cookie))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(&app, "/ui/s/alpha/", &cookie_header(&fresh))
+                .await
+                .status,
+            StatusCode::OK
+        );
+    }
+
+    // R4, R5: however it is used, a session ends 30 days after the first login.
+    #[tokio::test]
+    async fn a_session_never_outlives_the_absolute_limit() {
+        let time = new_time();
+        let app = login_world(Some(the_login()), &time).await;
+        let mut cookie = sign_in(&app, "token-a", "alpha").await;
+        // used every 4 days
+        for day in (4..=28).step_by(4) {
+            set_time(&time, START + day * DAY);
+            let a = send(&app, "/ui/s/alpha/", &cookie_header(&cookie)).await;
+            assert_eq!(a.status, StatusCode::OK, "day {day}");
+            if let Some(next) = a.set_cookies().first() {
+                cookie = pair_of(next);
+            }
+        }
+        set_time(&time, START + 30 * DAY - 1);
+        assert_eq!(
+            send(&app, "/ui/s/alpha/", &cookie_header(&cookie))
+                .await
+                .status,
+            StatusCode::OK
+        );
+        set_time(&time, START + 30 * DAY);
+        assert_eq!(
+            send(&app, "/ui/s/alpha/", &cookie_header(&cookie))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // R12
+    #[tokio::test]
+    async fn without_a_secret_there_is_no_login_and_a_cookie_counts_for_nothing() {
+        let time = new_time();
+        let with_login = login_world(Some(the_login()), &time).await;
+        let cookie = sign_in(&with_login, "token-a", "alpha").await;
+
+        let app = login_world(None, &time).await;
+        let a = send(&app, "/ui/login?code=x", &[]).await;
+        assert_eq!(a.status, StatusCode::NOT_FOUND);
+        let basic = basic("token-a");
+        let phone = send(&app, "/ui/s/alpha/phone", &[("authorization", &basic)]).await;
+        assert_eq!(phone.status, StatusCode::NOT_FOUND);
+        // a cookie from a server that has the secret is not looked at: Basic is asked for
+        let c = send(&app, "/ui/s/alpha/", &cookie_header(&cookie)).await;
+        assert_eq!(c.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            c.header(header::WWW_AUTHENTICATE),
+            Some(r#"Basic realm="notelet/alpha", charset="UTF-8""#)
+        );
+        // Basic is as before
+        let ok = send(&app, "/ui/s/alpha/", &[("authorization", &basic)]).await;
+        assert_eq!(ok.status, StatusCode::OK);
+
+        // no tokens at all: nothing to stand for
+        let (s, _, _) = call_raw(self::app(None).await, "/ui/login?code=x", None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, _, _) = call_raw(self::app(None).await, "/ui/s/alpha/phone", None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+
+    // R7: the 401 `/phone` gives a session is a refusal, so a session in its
+    // second half is not extended by it.
+    #[tokio::test]
+    async fn the_phone_refusal_of_a_session_carries_no_set_cookie() {
+        let time = new_time();
+        let app = login_world(Some(the_login()), &time).await;
+        let cookie = sign_in(&app, "token-a", "alpha").await;
+        set_time(&time, START + 4 * DAY);
+        let a = send(&app, "/ui/s/alpha/phone", &cookie_header(&cookie)).await;
+        assert_eq!(a.status, StatusCode::UNAUTHORIZED);
+        assert!(a.set_cookies().is_empty(), "{:?}", a.set_cookies());
+        // the same session on a page is extended
+        let b = send(&app, "/ui/s/alpha/", &cookie_header(&cookie)).await;
+        assert_eq!(b.status, StatusCode::OK);
+        assert_eq!(b.set_cookies().len(), 1);
+    }
+
+    // A bad cookie of the same name ahead of a good one does not shut it out.
+    #[tokio::test]
+    async fn a_good_session_after_a_bad_one_of_the_same_name_is_used() {
+        let time = new_time();
+        let app = login_world(Some(the_login()), &time).await;
+        let good = sign_in(&app, "token-a", "alpha").await;
+        let both = format!("{SESSION_COOKIE}=planted; {good}");
+        let a = send(&app, "/ui/s/alpha/", &cookie_header(&both)).await;
+        assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+        // and only bad ones are still refused
+        let bad = format!("{SESSION_COOKIE}=planted; {SESSION_COOKIE}=also-bad");
+        let b = send(&app, "/ui/s/alpha/", &cookie_header(&bad)).await;
+        assert_eq!(b.status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// A `Cookie` header line that is not visible ASCII holds none of our
+    /// cookies: it counts as no cookie and does not hide the other lines.
+    #[tokio::test]
+    async fn a_cookie_header_that_is_not_ascii_is_skipped() {
+        let time = new_time();
+        let app = login_world(Some(the_login()), &time).await;
+        let good = sign_in(&app, "token-a", "alpha").await;
+        let ask = |lines: Vec<HeaderValue>| {
+            let app = app.clone();
+            async move {
+                let mut req = HttpRequest::builder()
+                    .uri("/ui/s/alpha/")
+                    .header(header::HOST, "notes.invalid");
+                for line in lines {
+                    req = req.header(header::COOKIE, line);
+                }
+                app.oneshot(req.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        let junk = HeaderValue::from_bytes(b"x=\xff\xfe").unwrap();
+        let ok = HeaderValue::from_str(&good).unwrap();
+        assert_eq!(ask(vec![junk.clone(), ok]).await, StatusCode::OK);
+        assert_eq!(ask(vec![junk]).await, StatusCode::UNAUTHORIZED);
+    }
+
+    // A session cookie that cannot be made: `/ui/login` is a 500 with no
+    // redirect and no cookie; an extension sends the response unchanged.
+    #[test]
+    fn a_session_cookie_that_cannot_be_made_is_an_error_not_an_empty_header() {
+        let issued = the_login().start_session(&digest("token-a"), UnixTime::from_secs(START));
+        let mut bad = issued.clone();
+        bad.value = "a\nb".to_string();
+        assert!(session_cookie("/ui/s/alpha", &bad).is_err());
+        assert!(session_cookie("/ui/s/alpha", &issued).is_ok());
+
+        let failed = signed_in("/ui/s/alpha", &bad);
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(failed.headers().get(header::LOCATION).is_none());
+        assert!(failed.headers().get(header::SET_COOKIE).is_none());
+        let done = signed_in("/ui/s/alpha", &issued);
+        assert_eq!(done.status(), StatusCode::SEE_OTHER);
+        assert!(done.headers().get(header::SET_COOKIE).is_some());
+
+        let mut response = (StatusCode::OK, "page").into_response();
+        extend_session(&mut response, "/ui/s/alpha", &bad);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(header::SET_COOKIE).is_none());
+        extend_session(&mut response, "/ui/s/alpha", &issued);
+        assert!(response.headers().get(header::SET_COOKIE).is_some());
+    }
+
+    // No QR code: a 500, not a page that says "scan".
+    #[tokio::test]
+    async fn the_phone_page_without_a_qr_code_is_a_500() {
+        let scope = scope_of("alpha");
+        let url = "https://notes.invalid/ui/login?code=abc";
+        let failed = phone_page(&scope, url, Err(QrError::Empty));
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(failed.headers()[header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(failed.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!body.contains("Scan this code"), "{body}");
+        assert!(!body.contains("login?code"), "{body}");
+
+        let shown = phone_page(&scope, url, Ok("<svg></svg>".to_string()));
+        assert_eq!(shown.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(shown.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            body.contains("Scan this code") && body.contains("<svg>"),
+            "{body}"
         );
     }
 }

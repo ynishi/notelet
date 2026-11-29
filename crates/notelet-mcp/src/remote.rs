@@ -789,7 +789,10 @@ mod tests {
             Actor::new("alice"),
             NoteService::new(mem),
         );
-        Access::Tokens(Arc::new(Resolver::from_bound([(digest(TOKEN), bound)])))
+        Access::Tokens {
+            resolver: Arc::new(Resolver::from_bound([(digest(TOKEN), bound)])),
+            login: None,
+        }
     }
 
     /// A loopback `serve` router on an ephemeral port over a memory store,
@@ -818,7 +821,10 @@ mod tests {
         }
         let resolver = Resolver::open(table, &spaces).await.unwrap();
         let url = serve(crate::server::build_router(
-            &Access::Tokens(Arc::new(resolver)),
+            &Access::Tokens {
+                resolver: Arc::new(resolver),
+                login: None,
+            },
             &config(),
         ))
         .await;
@@ -969,7 +975,13 @@ mod tests {
             let spaces = spaces.clone();
             async move {
                 let resolver = Resolver::open(table, &spaces).await.unwrap();
-                crate::server::build_router(&Access::Tokens(Arc::new(resolver)), &config())
+                crate::server::build_router(
+                    &Access::Tokens {
+                        resolver: Arc::new(resolver),
+                        login: None,
+                    },
+                    &config(),
+                )
             }
         };
         let server = crate::remote::testing::Restartable::start(router_in(&ids[0]).await).await;

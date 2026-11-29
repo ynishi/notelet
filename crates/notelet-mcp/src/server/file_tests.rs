@@ -657,10 +657,10 @@ async fn the_flow_runs_through_the_remote_backend() {
         Actor::new("alice"),
         NoteService::new(mem.clone()),
     );
-    let access = Access::Tokens(Arc::new(Resolver::from_bound([(
-        digest(TOKEN),
-        remote_side,
-    )])));
+    let access = Access::Tokens {
+        resolver: Arc::new(Resolver::from_bound([(digest(TOKEN), remote_side)])),
+        login: None,
+    };
     let cfg = Config {
         bind: "127.0.0.1:0".parse().unwrap(),
         actor: "fallback".into(),
