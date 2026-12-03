@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows Keep
 
 ## [Unreleased]
 
+## [0.10.1](https://github.com/ynishi/notelet/compare/v0.10.0...v0.10.1) - 2026-12-03
+
+### Other
+
+- say NOTELET_FILE_ROOT is an absolute path
+
 ## [0.10.0](https://github.com/ynishi/notelet/compare/v0.9.0...v0.10.0) - 2026-11-29
 
 ### Added
