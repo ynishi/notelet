@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows Keep
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/ynishi/notelet/compare/v0.10.1...v0.11.0) - 2026-12-03
+
+### Added
+
+- read a line range with note_get and hint nearby prefixes when note_list is empty
+
 ## [0.10.1](https://github.com/ynishi/notelet/compare/v0.10.0...v0.10.1) - 2026-12-03
 
 ### Other
