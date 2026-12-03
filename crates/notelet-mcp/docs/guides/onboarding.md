@@ -33,7 +33,7 @@ path you pass.
 
 ## Files instead of context (local mode)
 
-When the operator sets `NOTELET_FILE_ROOT` (an existing directory, outside any repository checkout, since note bodies are private), a body can go through a file instead of through your context. This works over `stdio`, and on a `serve` that is bound to a loopback address and has a token; with no root, or on a hosted server, these parameters and `note_restore` are not listed. File names are relative to the root; absolute names, `..`, a trailing `/` and links that lead out of the root are refused.
+When the operator sets `NOTELET_FILE_ROOT` (an existing directory, outside any repository checkout, since note bodies are private), a body can go through a file instead of through your context. The root is given as an absolute path: notelet does not expand `~` or `$HOME`, and a relative path is taken against the working directory of the process. This works over `stdio`, and on a `serve` that is bound to a loopback address and has a token; with no root, or on a hosted server, these parameters and `note_restore` are not listed. File names are relative to the root; absolute names, `..`, a trailing `/` and links that lead out of the root are refused.
 
 - `note_get { path, to_file: "work/doc.md" }` writes the body to the file (overwriting it, unless it holds an unresolved conflict; restore or delete that first) and answers `version`, `size` and `sha256` without `body`. It cannot be combined with `tail_lines` or `max_bytes`: a partial body in a file would later replace the whole note.
 - `note_put { path, from_file: "work/doc.md", expected_version }` reads the new body from the file (give exactly one of `body` and `from_file`). Locking is unchanged; compare the answer's `sha256` with the file's.
