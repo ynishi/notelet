@@ -2,7 +2,9 @@
 //! and an adapter for notes; [`Spaces`] is the contract for the spaces that
 //! hold them.
 //!
-//! **A `NoteRepo` is the notes of one space.** Its ten methods take no space
+//! **A `NoteRepo` is the notes of one space.** Its ten methods (the count is
+//! unchanged by line ranges and listing hints: only the arguments and answers
+//! of `get_view` and `list` grew) take no space
 //! argument: the space is fixed when the repository is made, and every
 //! method works inside it and nowhere else. There are four implementations:
 //! the Postgres adapter ([`crate::pg`]) and the in-memory adapter
@@ -37,8 +39,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::domain::{
-    DumpEntry, Filter, Note, NoteMeta, NotePath, NoteView, Page, PageOut, Revision, RevisionMeta,
-    SearchHit, Space, SpaceName, Tail,
+    DumpEntry, Excerpt, Filter, Listing, Note, NotePath, NoteView, Page, PageOut, PrefixProbe,
+    Revision, RevisionMeta, SearchHit, Space, SpaceName,
 };
 use crate::error::CoreError;
 
@@ -111,10 +113,18 @@ pub trait NoteRepo: Send + Sync {
     async fn get(&self, path: &NotePath) -> Result<Option<Note>, CoreError>;
 
     /// The note at `path` as a read returns it: [`NoteView`], whose body is
-    /// cut by `tail` (see [`Tail`]; [`Tail::whole`] for all of it). The same
-    /// fetch as [`NoteRepo::get`]; the cut happens in
-    /// [`NoteView::of`], so adapters cannot disagree about it.
-    async fn get_view(&self, path: &NotePath, tail: &Tail) -> Result<Option<NoteView>, CoreError>;
+    /// the part selected by `excerpt` (a tail or a range of lines, see
+    /// [`Excerpt`]; [`Excerpt::whole`] for all of it). The same fetch as
+    /// [`NoteRepo::get`]; the cut happens in [`NoteView::of`] (through
+    /// [`crate::domain::excerpt_span`]), so adapters cannot disagree about it,
+    /// and a line range outside the note is [`CoreError::InvalidLines`]. An
+    /// adapter that asks another notelet may pass a [`Tail`](crate::domain::Tail)
+    /// on ([`Excerpt::as_tail`]) but cuts a line range itself.
+    async fn get_view(
+        &self,
+        path: &NotePath,
+        excerpt: &Excerpt,
+    ) -> Result<Option<NoteView>, CoreError>;
 
     /// Create or replace the body with optimistic locking.
     ///
@@ -156,12 +166,24 @@ pub trait NoteRepo: Send + Sync {
 
     /// Notes whose path starts with `prefix` (empty = all) and satisfy every
     /// filter, ordered by path, paged.
+    ///
+    /// The hint is part of the contract. When the page returned is empty and
+    /// `probe` is `Some`, the adapter collects a [`crate::domain::PrefixScan`] of this space's
+    /// notes (whether any note starts with `prefix`, filters ignored; the
+    /// paths that start with [`PrefixProbe::scan_prefix`], in path order, at
+    /// most [`PrefixProbe::MAX_SCAN`]) and answers
+    /// `Listing::empty(probe.hint(scan))`. In every other case the answer is
+    /// `Listing::of_page(page)` (hint `NotLooked`). The adapter collects the
+    /// facts and decides nothing about them. An adapter that asks another
+    /// notelet does not send the probe; it reads the hint that notelet
+    /// returns.
     async fn list(
         &self,
         prefix: &str,
         filters: &[Filter],
         page: &Page,
-    ) -> Result<PageOut<NoteMeta>, CoreError>;
+        probe: Option<&PrefixProbe>,
+    ) -> Result<Listing, CoreError>;
 
     /// Notes whose path or body contains `text` (case-insensitive substring),
     /// under `prefix`, ordered by path, paged. The snippet is a window around
@@ -195,8 +217,12 @@ impl<T: NoteRepo + ?Sized> NoteRepo for Arc<T> {
     async fn get(&self, path: &NotePath) -> Result<Option<Note>, CoreError> {
         (**self).get(path).await
     }
-    async fn get_view(&self, path: &NotePath, tail: &Tail) -> Result<Option<NoteView>, CoreError> {
-        (**self).get_view(path, tail).await
+    async fn get_view(
+        &self,
+        path: &NotePath,
+        excerpt: &Excerpt,
+    ) -> Result<Option<NoteView>, CoreError> {
+        (**self).get_view(path, excerpt).await
     }
     async fn put(
         &self,
@@ -218,8 +244,9 @@ impl<T: NoteRepo + ?Sized> NoteRepo for Arc<T> {
         prefix: &str,
         filters: &[Filter],
         page: &Page,
-    ) -> Result<PageOut<NoteMeta>, CoreError> {
-        (**self).list(prefix, filters, page).await
+        probe: Option<&PrefixProbe>,
+    ) -> Result<Listing, CoreError> {
+        (**self).list(prefix, filters, page, probe).await
     }
     async fn search(
         &self,

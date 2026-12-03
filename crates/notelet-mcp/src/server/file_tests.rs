@@ -48,6 +48,8 @@ async fn get_to(s: &NoteletMcp, path: &str, to: &str) -> CallToolResult {
             path: path.into(),
             tail_lines: None,
             max_bytes: None,
+            first_line: None,
+            last_line: None,
             to_file: Some(to.into()),
         }),
         Extensions::default(),
@@ -186,13 +188,23 @@ async fn names_outside_the_root_are_refused() {
 async fn to_file_with_a_tail_is_refused() {
     let f = fixture("tail");
     ok(&put(&f.s, Some("a\nb\n"), None, None, None).await);
-    for (l, m) in [(Some(1), None), (None, Some(2)), (Some(1), Some(2))] {
+    // (tail_lines, max_bytes, first_line, last_line)
+    for (l, m, first, last) in [
+        (Some(1), None, None, None),
+        (None, Some(2), None, None),
+        (Some(1), Some(2), None, None),
+        (None, None, Some(1), None),
+        (None, None, None, Some(1)),
+        (None, None, Some(1), Some(2)),
+    ] {
         let r =
             f.s.note_get(
                 Parameters(GetParams {
                     path: P.into(),
                     tail_lines: l,
                     max_bytes: m,
+                    first_line: first,
+                    last_line: last,
                     to_file: Some("t.md".into()),
                 }),
                 Extensions::default(),
@@ -202,6 +214,7 @@ async fn to_file_with_a_tail_is_refused() {
         let e = err(&r);
         assert_eq!(e["kind"], "Validation");
         assert!(e["message"].as_str().unwrap().contains("tail_lines"));
+        assert!(e["message"].as_str().unwrap().contains("first_line"));
     }
     assert!(!f.dir.join("t.md").exists());
 }

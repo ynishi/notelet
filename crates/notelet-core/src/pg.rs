@@ -11,6 +11,12 @@
 //!    search text are escaped with [`escape_like`] so `%` and `_` in them
 //!    are literal; only the `like` / `ilike` filter ops hand the caller's
 //!    pattern through verbatim, which is their point.
+//!    The listing hint (`list` with a [`crate::domain::PrefixProbe`] and an
+//!    empty page) follows the same rules: one statement, the prefix and the
+//!    scan prefix escaped and bound, the limit
+//!    ([`crate::domain::PrefixProbe::MAX_SCAN`]) bound, and no judgment in
+//!    SQL (it returns whether the prefix has a note and the paths in path
+//!    order; the domain decides what is near).
 //! 3. **Every statement that touches `notes` or `revisions` carries
 //!    `space_id = $n`**, subqueries and the lost-create check included, and
 //!    `list`, `search` and `dump` put that condition first. The id comes from
@@ -89,8 +95,9 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 
 use crate::domain::{
-    escape_like, DumpEntry, Filter, FilterValue, Note, NoteMeta, NotePath, NoteView, Page, PageOut,
-    Revision, RevisionMeta, SearchHit, Space, SpaceId, SpaceName, Tail,
+    escape_like, DumpEntry, Excerpt, Filter, FilterValue, Listing, Note, NoteMeta, NotePath,
+    NoteView, Page, PageOut, PrefixProbe, PrefixScan, Revision, RevisionMeta, SearchHit, Space,
+    SpaceId, SpaceName,
 };
 use crate::error::CoreError;
 use crate::port::{NoteRepo, OpenSpace, PutResult, Spaces};
@@ -550,8 +557,15 @@ impl NoteRepo for PgNoteRepo {
         row.map(NoteRow::into_note).transpose()
     }
 
-    async fn get_view(&self, path: &NotePath, tail: &Tail) -> Result<Option<NoteView>, CoreError> {
-        Ok(self.get(path).await?.map(|note| NoteView::of(note, tail)))
+    async fn get_view(
+        &self,
+        path: &NotePath,
+        excerpt: &Excerpt,
+    ) -> Result<Option<NoteView>, CoreError> {
+        self.get(path)
+            .await?
+            .map(|note| NoteView::of(note, excerpt))
+            .transpose()
     }
 
     async fn put(
@@ -619,7 +633,8 @@ impl NoteRepo for PgNoteRepo {
         prefix: &str,
         filters: &[Filter],
         page: &Page,
-    ) -> Result<PageOut<NoteMeta>, CoreError> {
+        probe: Option<&PrefixProbe>,
+    ) -> Result<Listing, CoreError> {
         let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
             "SELECT path, version, updated_at, updated_by, octet_length(body)::bigint AS size FROM notes WHERE space_id = ",
         );
@@ -656,9 +671,30 @@ impl NoteRepo for PgNoteRepo {
                 size: r.try_get("size")?,
             });
         }
-        Ok(PageOut::from_overfetch(out, page.limit, |m| {
-            m.path.as_str()
-        }))
+        let out = PageOut::from_overfetch(out, page.limit, |m| m.path.as_str());
+        match probe {
+            Some(probe) if out.items.is_empty() => {
+                // Facts only, in one statement: whether any note of this
+                // space starts with the prefix (no filters, no cursor), and
+                // the paths under the scan prefix in path order. Always one
+                // row. `PrefixProbe::hint` does the judging.
+                let row = sqlx::query(
+                    "SELECT EXISTS (SELECT 1 FROM notes WHERE space_id = $1 AND path LIKE $2 ESCAPE '\\') AS occupied, \
+                            coalesce(array_agg(p.path ORDER BY p.path), ARRAY[]::text[]) AS paths \
+                     FROM (SELECT path FROM notes WHERE space_id = $1 AND path LIKE $3 ESCAPE '\\' \
+                           ORDER BY path LIMIT $4) p",
+                )
+                .bind(self.space_id())
+                .bind(format!("{}%", escape_like(prefix)))
+                .bind(format!("{}%", escape_like(&probe.scan_prefix())))
+                .bind(i64::from(PrefixProbe::MAX_SCAN))
+                .fetch_one(&self.pool)
+                .await?;
+                let scan = PrefixScan::new(row.try_get("occupied")?, row.try_get("paths")?);
+                Ok(Listing::empty(probe.hint(scan)))
+            }
+            _ => Ok(Listing::of_page(out)),
+        }
     }
 
     /// Case folding (`ILIKE`, `lower()`) follows the database's `LC_CTYPE`;
@@ -819,6 +855,14 @@ mod tests {
         let spaces = migrated(&url).await;
         let tag = format!("ct{}", std::process::id());
         contract_tests::spaces_do_not_mix(&spaces, &spaces, &tag).await;
+    }
+
+    #[tokio::test]
+    async fn listing_hint_matches_the_contract() {
+        let Some(url) = test_url() else { return };
+        let spaces = migrated(&url).await;
+        let tag = format!("ch{}", std::process::id());
+        contract_tests::listing_hint(&spaces, &tag).await;
     }
 
     #[tokio::test]

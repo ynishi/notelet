@@ -304,9 +304,10 @@ impl Tail {
 /// The byte offset in `body` where the part selected by `tail` starts
 /// (`0` = the whole body). Always a char boundary.
 ///
-/// 1. `lines = L`: one trailing `\n` is not counted, so `"a\nb\nc\n"` with
-///    `L = 1` starts at `"c\n"`. The start is the byte just after the L-th
-///    `\n` counted from the end; with fewer than L newlines it is `0`.
+/// 1. `lines = L`: lines are those of [`Lines`] (one trailing `\n` does not
+///    start a line), so `"a\nb\nc\n"` with `L = 1` starts at `"c\n"`. The
+///    start is the first byte of the L-th line from the end; when the body
+///    has no more than L lines it is `0`.
 /// 2. `max_bytes = M`, when what remains is longer than M: let `s = n - M`.
 ///    If `s` is `0` or the byte before it is `\n`, the window already starts
 ///    on a line and `s` is kept. Otherwise `s` moves to just after the first
@@ -321,22 +322,8 @@ pub fn tail_start(body: &str, tail: &Tail) -> usize {
     let bytes = body.as_bytes();
     let n = bytes.len();
     let mut start = 0;
-    if let Some(lines) = tail.lines {
-        let end = if bytes.last() == Some(&b'\n') {
-            n - 1
-        } else {
-            n
-        };
-        let mut seen = 0u32;
-        for i in (0..end).rev() {
-            if bytes[i] == b'\n' {
-                seen += 1;
-                if seen == lines {
-                    start = i + 1;
-                    break;
-                }
-            }
-        }
+    if let Some(wanted) = tail.lines {
+        start = Lines::start_of_last(body, wanted);
     }
     if let Some(max) = tail.max_bytes {
         let max = max as usize;
@@ -358,11 +345,257 @@ pub fn tail_start(body: &str, tail: &Tail) -> usize {
     start
 }
 
-/// A note as a read returns it: the body may be a tail (see [`Tail`]).
+/// The lines of a body: the one definition of "a line" in notelet.
+///
+/// A body is split on `\n`. One trailing `\n` does not start a new line (the
+/// count is that of [`str::lines`]); a `\r` stays in the content of its line.
+/// An empty body has no lines. Everything that numbers or cuts lines
+/// ([`tail_start`], [`excerpt_span`], and the browser view's `#L<a>-L<b>`
+/// references and code view in `notelet-mcp`) asks this type, so they cannot
+/// disagree. Line numbers are 1-based.
+#[derive(Debug, Clone)]
+pub struct Lines<'a> {
+    body: &'a str,
+    /// Byte offset of the first byte of each line.
+    starts: Vec<usize>,
+}
+
+impl<'a> Lines<'a> {
+    /// Index the lines of `body`.
+    pub fn of(body: &'a str) -> Self {
+        let mut starts = Vec::new();
+        if !body.is_empty() {
+            starts.push(0);
+            let n = body.len();
+            for (i, b) in body.bytes().enumerate() {
+                if b == b'\n' && i + 1 < n {
+                    starts.push(i + 1);
+                }
+            }
+        }
+        Self { body, starts }
+    }
+
+    /// The byte offset where the last `n` lines of `body` start: `0` when the
+    /// body has no more than `n` lines, otherwise the start of line
+    /// `count - n + 1`; for `n = 0` the end of the body (no line). It follows
+    /// the definition of this type exactly (one trailing `\n` starts no
+    /// line), but scans backward from the end and builds no index, so reading
+    /// the tail of a long note costs only the tail. A test pins it against
+    /// [`Lines::of`] and [`Lines::span`].
+    pub fn start_of_last(body: &str, n: u32) -> usize {
+        let bytes = body.as_bytes();
+        if n == 0 {
+            return bytes.len();
+        }
+        // A `\n` at `i` starts line `i + 1` only when something follows it, so
+        // a final `\n` is not looked at.
+        let end = if bytes.last() == Some(&b'\n') {
+            bytes.len() - 1
+        } else {
+            bytes.len()
+        };
+        let mut seen = 0u32;
+        for i in (0..end).rev() {
+            if bytes[i] == b'\n' {
+                seen += 1;
+                if seen == n {
+                    return i + 1;
+                }
+            }
+        }
+        0
+    }
+
+    /// The number of lines (0 for an empty body).
+    pub fn count(&self) -> u32 {
+        u32::try_from(self.starts.len()).unwrap_or(u32::MAX)
+    }
+
+    /// The 1-based number of the line holding the byte at `byte_offset`
+    /// (an offset past the end is on the last line; an empty body answers 1).
+    pub fn line_at(&self, byte_offset: usize) -> u32 {
+        let before = self.starts.partition_point(|&s| s <= byte_offset);
+        u32::try_from(before.max(1)).unwrap_or(u32::MAX)
+    }
+
+    /// The bytes from the start of line `first` to the end of line `last`,
+    /// the `\n` ending `last` included when it has one. `None` when
+    /// `first` is 0, `first > last` or `last` is past the last line; never
+    /// panics.
+    pub fn span(&self, first: u32, last: u32) -> Option<std::ops::Range<usize>> {
+        if first == 0 || first > last || last > self.count() {
+            return None;
+        }
+        let start = self.starts[first as usize - 1];
+        let end = self
+            .starts
+            .get(last as usize)
+            .copied()
+            .unwrap_or(self.body.len());
+        Some(start..end)
+    }
+
+    /// Line `n` as shown: without its `\n` and the `\r` just before that
+    /// `\n` (the same text as the matching item of [`str::lines`]). `None`
+    /// when there is no line `n`.
+    pub fn text(&self, n: u32) -> Option<&'a str> {
+        let line = &self.body[self.span(n, n)?];
+        Some(match line.strip_suffix('\n') {
+            Some(l) => l.strip_suffix('\r').unwrap_or(l),
+            None => line,
+        })
+    }
+}
+
+/// A 1-based, inclusive range of lines. At least one end is given: a missing
+/// `first` is line 1, a missing `last` is the last line of the note. A zero,
+/// or `first` after `last`, is refused by [`LineRange::new`]; whether the
+/// range lies inside a particular note is decided by [`excerpt_span`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineRange {
+    first: Option<u32>,
+    last: Option<u32>,
+}
+
+impl LineRange {
+    /// Validate the range; a failure is [`CoreError::InvalidLines`].
+    pub fn new(first: Option<u32>, last: Option<u32>) -> Result<Self, CoreError> {
+        if first.is_none() && last.is_none() {
+            return Err(CoreError::InvalidLines(
+                "first_line or last_line is required".into(),
+            ));
+        }
+        if first == Some(0) {
+            return Err(CoreError::InvalidLines(
+                "first_line must be at least 1".into(),
+            ));
+        }
+        if last == Some(0) {
+            return Err(CoreError::InvalidLines(
+                "last_line must be at least 1".into(),
+            ));
+        }
+        if let (Some(f), Some(l)) = (first, last) {
+            if f > l {
+                return Err(CoreError::InvalidLines(format!(
+                    "first_line {f} is after last_line {l}"
+                )));
+            }
+        }
+        Ok(Self { first, last })
+    }
+
+    /// The first line asked for, if given.
+    pub fn first(&self) -> Option<u32> {
+        self.first
+    }
+
+    /// The last line asked for, if given.
+    pub fn last(&self) -> Option<u32> {
+        self.last
+    }
+}
+
+/// Which part of a body a read returns: the end ([`Tail`]) or a range of
+/// lines ([`LineRange`]). Built by [`Excerpt::parse`], applied by
+/// [`NoteView::of`] through [`excerpt_span`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Excerpt {
+    /// The end of the body.
+    Tail(Tail),
+    /// The lines `first..=last`.
+    Lines(LineRange),
+}
+
+impl Excerpt {
+    /// The whole body.
+    pub fn whole() -> Self {
+        Excerpt::Tail(Tail::whole())
+    }
+
+    /// Decide whether a read's arguments are a valid excerpt, and which:
+    /// this is the only place that judges the combination. Line arguments
+    /// together with `tail_lines` or `max_bytes` are refused
+    /// ([`CoreError::InvalidLines`]); line arguments alone go through
+    /// [`LineRange::new`]; otherwise [`Tail::new`].
+    pub fn parse(req: &ReadRequest) -> Result<Self, CoreError> {
+        let has_lines = req.first_line.is_some() || req.last_line.is_some();
+        let has_tail = req.tail_lines.is_some() || req.max_bytes.is_some();
+        if has_lines && has_tail {
+            return Err(CoreError::InvalidLines(
+                "first_line and last_line cannot be combined with tail_lines or max_bytes".into(),
+            ));
+        }
+        if has_lines {
+            Ok(Excerpt::Lines(LineRange::new(
+                req.first_line,
+                req.last_line,
+            )?))
+        } else {
+            Ok(Excerpt::Tail(Tail::new(req.tail_lines, req.max_bytes)?))
+        }
+    }
+
+    /// The tail when this excerpt is one: what a remote notelet can be asked
+    /// for directly. `None` for a line range.
+    pub fn as_tail(&self) -> Option<&Tail> {
+        match self {
+            Excerpt::Tail(t) => Some(t),
+            Excerpt::Lines(_) => None,
+        }
+    }
+}
+
+/// The raw arguments of a read, as a transport received them. No invariant
+/// of its own: [`Excerpt::parse`] judges them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReadRequest {
+    pub tail_lines: Option<u32>,
+    pub max_bytes: Option<u32>,
+    pub first_line: Option<u32>,
+    pub last_line: Option<u32>,
+}
+
+/// The byte range of `body` that `excerpt` selects. The only place that
+/// decides what part of a body a read returns, and (for a line range)
+/// whether the range lies inside the note; only [`NoteView::of`] calls it.
+///
+/// A tail is `tail_start(body, tail)..len`. A line range is resolved with
+/// [`Lines`]: `first` defaults to 1, `last` to the number of lines. A `first`
+/// or `last` past the last line is [`CoreError::InvalidLines`], and the
+/// message says how many lines the note has; a note with no lines (an empty
+/// body) has no range inside it.
+pub fn excerpt_span(body: &str, excerpt: &Excerpt) -> Result<std::ops::Range<usize>, CoreError> {
+    match excerpt {
+        Excerpt::Tail(tail) => Ok(tail_start(body, tail)..body.len()),
+        Excerpt::Lines(range) => {
+            let lines = Lines::of(body);
+            let count = lines.count();
+            let first = range.first.unwrap_or(1);
+            let last = range.last.unwrap_or(count);
+            lines.span(first, last).ok_or_else(|| {
+                let asked = match (range.first, range.last) {
+                    (Some(f), Some(l)) => format!("lines {f}-{l}"),
+                    (Some(f), None) => format!("lines from {f}"),
+                    (None, Some(l)) => format!("lines up to {l}"),
+                    (None, None) => "lines".to_string(),
+                };
+                CoreError::InvalidLines(format!(
+                    "{asked} are outside the note: it has {count} {}",
+                    if count == 1 { "line" } else { "lines" }
+                ))
+            })
+        }
+    }
+}
+
+/// A note as a read returns it: the body may be a part (see [`Excerpt`]).
 /// `size` is the byte length of the **whole** body (the number `note_list`
-/// reports) and `truncated` says the body is only its end. A truncated
-/// body must never be written back with `put`: it would replace the whole
-/// note with the fragment.
+/// reports) and `truncated` says the body is only a part of it: the end for a
+/// [`Tail`], any lines for a [`LineRange`]. A truncated body must never be
+/// written back with `put`: it would replace the whole note with the
+/// fragment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteView {
     pub path: NotePath,
@@ -372,29 +605,33 @@ pub struct NoteView {
     pub updated_by: String,
     /// Body length in bytes (UTF-8) of the whole note, not of `body`.
     pub size: i64,
-    /// `true` when `body` is only the end of the note.
+    /// `true` when `body` is only a part of the note (not `0..len`).
     pub truncated: bool,
 }
 
 impl NoteView {
-    /// View `note` through `tail`.
-    pub fn of(note: Note, tail: &Tail) -> Self {
-        let size = note.body.len() as i64;
-        let start = tail_start(&note.body, tail);
-        let body = if start == 0 {
-            note.body
+    /// View `note` through `excerpt`. The span comes from [`excerpt_span`]
+    /// and nothing else cuts a body; a line range outside the note is
+    /// [`CoreError::InvalidLines`]. `truncated` is "the body returned is not
+    /// the whole body".
+    pub fn of(note: Note, excerpt: &Excerpt) -> Result<Self, CoreError> {
+        let size = note.body.len();
+        let span = excerpt_span(&note.body, excerpt)?;
+        let truncated = !(span.start == 0 && span.end == size);
+        let body = if truncated {
+            note.body[span].to_string()
         } else {
-            note.body[start..].to_string()
+            note.body
         };
-        Self {
+        Ok(Self {
             path: note.path,
             body,
             version: note.version,
             updated_at: note.updated_at,
             updated_by: note.updated_by,
-            size,
-            truncated: start > 0,
-        }
+            size: size as i64,
+            truncated,
+        })
     }
 }
 
@@ -671,6 +908,208 @@ impl<T> PageOut<T> {
     }
 }
 
+/// The rule for "what did you mean?" on an empty listing: whether to look,
+/// how a prefix splits, what counts as near, in what order, and how many.
+/// Every part of that judgment is here; an adapter only collects the facts
+/// ([`PrefixScan`]) and calls [`PrefixProbe::hint`].
+///
+/// A prefix such as `projects/foo/` is read as a directory name `foo` under
+/// `projects/` (there is no directory object; this is only a reading of the
+/// string). The candidates are the paths that start with `parent` plus the
+/// first three characters of `name` ([`PrefixProbe::scan_prefix`]), which an
+/// index on the path can answer; each is reduced to its first segment under
+/// `parent` (`segment/` when the path goes on, `segment` when it ends),
+/// de-duplicated, and ranked by how many leading characters it shares with
+/// `name` (longer first, then by text). The first [`PrefixProbe::MAX_NEARBY`]
+/// are the answer. A typo inside the first three characters (`porjects/`) is
+/// not found; a directory that is a little longer or shorter than the one
+/// asked for (`foo-proto` for `foo`) is. When more than
+/// [`PrefixProbe::MAX_SCAN`] paths start with the scan prefix, only the first
+/// `MAX_SCAN` in path order are considered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixProbe {
+    prefix: String,
+    parent: String,
+    name: String,
+}
+
+impl PrefixProbe {
+    /// The most paths an adapter collects for one probe.
+    pub const MAX_SCAN: u32 = 1000;
+    /// The most candidates a [`PrefixHint::Nearby`] carries.
+    pub const MAX_NEARBY: usize = 5;
+
+    /// Whether to look, and how to split `prefix`: the only place that
+    /// decides either. `None` when a `cursor` is present (a later page
+    /// is not an empty listing), or when the prefix has no last segment to
+    /// compare (it is empty, or ends in more than one `/`). One trailing `/`
+    /// is dropped; what is left splits at its last `/` into `parent` (with
+    /// the `/`; empty if none) and `name`.
+    pub fn for_listing(prefix: &str, cursor: Option<&str>) -> Option<Self> {
+        if cursor.is_some() {
+            return None;
+        }
+        let trimmed = prefix.strip_suffix('/').unwrap_or(prefix);
+        let (parent, name) = match trimmed.rfind('/') {
+            Some(i) => trimmed.split_at(i + 1),
+            None => ("", trimmed),
+        };
+        if name.is_empty() {
+            return None;
+        }
+        Some(Self {
+            prefix: prefix.to_string(),
+            parent: parent.to_string(),
+            name: name.to_string(),
+        })
+    }
+
+    /// The prefix the listing was asked for, as given.
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// The prefix whose paths the adapter collects (in path order, at most
+    /// [`PrefixProbe::MAX_SCAN`]): `parent` plus the first three characters
+    /// of `name` (all of `name` when it is shorter).
+    pub fn scan_prefix(&self) -> String {
+        let head: String = self.name.chars().take(3).collect();
+        format!("{}{head}", self.parent)
+    }
+
+    /// The rest of the judgment. If the prefix has notes
+    /// ([`PrefixScan::new`]'s `prefix_occupied`) the filters removed them all:
+    /// [`PrefixHint::PrefixHasNotes`]. Otherwise the candidates described in
+    /// the type's doc, as [`PrefixHint::Nearby`] (possibly empty: looked, and
+    /// nothing is near).
+    pub fn hint(&self, scan: PrefixScan) -> PrefixHint {
+        if scan.prefix_occupied {
+            return PrefixHint::PrefixHasNotes;
+        }
+        let mut candidates = std::collections::BTreeSet::new();
+        for path in &scan.paths {
+            let Some(rest) = path.strip_prefix(self.parent.as_str()) else {
+                continue;
+            };
+            let candidate = match rest.find('/') {
+                Some(i) => &rest[..=i],
+                None => rest,
+            };
+            if !candidate.is_empty() {
+                candidates.insert(candidate.to_string());
+            }
+        }
+        let mut ranked: Vec<(usize, String)> = candidates
+            .into_iter()
+            .map(|c| (self.common_with_name(&c), c))
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        PrefixHint::Nearby(
+            ranked
+                .into_iter()
+                .take(Self::MAX_NEARBY)
+                .map(|(_, c)| format!("{}{c}", self.parent))
+                .collect(),
+        )
+    }
+
+    fn common_with_name(&self, candidate: &str) -> usize {
+        candidate
+            .chars()
+            .zip(self.name.chars())
+            .take_while(|(a, b)| a == b)
+            .count()
+    }
+}
+
+/// The facts an adapter collected for a [`PrefixProbe`]: whether any note
+/// starts with the prefix (filters ignored, this space only), and the paths
+/// that start with the probe's scan prefix, in path order. No judgment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixScan {
+    prefix_occupied: bool,
+    paths: Vec<String>,
+}
+
+impl PrefixScan {
+    /// Wrap what the adapter found.
+    pub fn new(prefix_occupied: bool, paths: Vec<String>) -> Self {
+        Self {
+            prefix_occupied,
+            paths,
+        }
+    }
+}
+
+/// What a listing says about its prefix when the page is empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrefixHint {
+    /// Not looked at: the page was not empty, no probe was asked for, a
+    /// cursor was present, or a remote notelet said nothing.
+    NotLooked,
+    /// The prefix has notes; the filters removed every one.
+    PrefixHasNotes,
+    /// Looked: the nearest paths by the rule of [`PrefixProbe`]. Empty means
+    /// nothing is near.
+    Nearby(Vec<String>),
+}
+
+/// A page of a listing and what is known about its prefix. The fields are
+/// private and there are two constructors, so a non-empty page with a
+/// "nearby" answer cannot be made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    page: PageOut<NoteMeta>,
+    hint: PrefixHint,
+}
+
+impl Listing {
+    /// A page with no hint ([`PrefixHint::NotLooked`]).
+    pub fn of_page(page: PageOut<NoteMeta>) -> Self {
+        Self {
+            page,
+            hint: PrefixHint::NotLooked,
+        }
+    }
+
+    /// An empty page (no items, no cursor) with `hint`.
+    pub fn empty(hint: PrefixHint) -> Self {
+        Self {
+            page: PageOut {
+                items: Vec::new(),
+                next_cursor: None,
+            },
+            hint,
+        }
+    }
+
+    /// The page.
+    pub fn page(&self) -> &PageOut<NoteMeta> {
+        &self.page
+    }
+
+    /// The hint.
+    pub fn hint(&self) -> &PrefixHint {
+        &self.hint
+    }
+
+    /// Take the page and the hint apart.
+    pub fn into_parts(self) -> (PageOut<NoteMeta>, PrefixHint) {
+        (self.page, self.hint)
+    }
+}
+
+/// Whether a caller of [`crate::service::NoteService::list`] wants the hint.
+/// `Skip` builds no [`PrefixProbe`], so a local adapter (Postgres, memory, a
+/// cache's mirror) runs no extra query. Over a remote store it does not stop
+/// the remote's own lookup (nothing on the wire says "skip"): the remote may
+/// look and the answer is ignored, and the hint is `NotLooked` here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListHint {
+    Want,
+    Skip,
+}
+
 /// Escape `%`, `_` and `\` in `s` so it matches literally inside a LIKE
 /// pattern that uses `\` as the escape character.
 pub fn escape_like(s: &str) -> String {
@@ -845,15 +1284,405 @@ mod tests {
             updated_at: Utc::now(),
             updated_by: "t".into(),
         };
-        let whole = NoteView::of(note.clone(), &Tail::whole());
+        let whole = NoteView::of(note.clone(), &Excerpt::whole()).unwrap();
         assert_eq!(whole.body, "a\nb\nc\n");
         assert!(!whole.truncated);
         assert_eq!(whole.size, 6);
-        let t = NoteView::of(note, &tail(Some(1), None));
+        let t = NoteView::of(note, &Excerpt::Tail(tail(Some(1), None))).unwrap();
         assert_eq!(t.body, "c\n");
         assert!(t.truncated);
         assert_eq!(t.size, 6);
         assert_eq!(t.version, 3);
+    }
+
+    fn note_with(body: &str) -> Note {
+        Note {
+            path: NotePath::parse("n/a.md").unwrap(),
+            body: body.into(),
+            version: 1,
+            updated_at: Utc::now(),
+            updated_by: "t".into(),
+        }
+    }
+
+    fn range(first: Option<u32>, last: Option<u32>) -> Excerpt {
+        Excerpt::Lines(LineRange::new(first, last).unwrap())
+    }
+
+    #[test]
+    fn lines_count_follows_str_lines() {
+        for body in [
+            "",
+            "a",
+            "a\n",
+            "a\nb",
+            "a\nb\n",
+            "a\n\n",
+            "\n",
+            "\n\n",
+            "a\r\nb\r\n",
+            "\u{65e5}\u{672c}\n\u{8a9e}\n",
+        ] {
+            let l = Lines::of(body);
+            assert_eq!(l.count() as usize, body.lines().count(), "{body:?}");
+            for (i, expected) in body.lines().enumerate() {
+                assert_eq!(l.text(i as u32 + 1), Some(expected), "{body:?} line {i}");
+            }
+            assert_eq!(l.text(0), None);
+            assert_eq!(l.text(l.count() + 1), None);
+        }
+    }
+
+    /// The backward scan gives the start the index gives, for every `n`.
+    #[test]
+    fn start_of_last_agrees_with_the_index() {
+        for body in [
+            "",
+            "\n",
+            "\n\n",
+            "a",
+            "a\n",
+            "a\nb",
+            "a\nb\n",
+            "a\nb\n\n",
+            "a\n\nb\n",
+            "a\r\nb\r\nc\r\n",
+            "a\r\nb\r\nc",
+            "\u{65e5}\u{672c}\n\u{8a9e}\n",
+        ] {
+            let lines = Lines::of(body);
+            let count = lines.count();
+            for n in 1..=count + 2 {
+                let by_index = if count > n {
+                    lines.span(count - n + 1, count).unwrap().start
+                } else {
+                    0
+                };
+                assert_eq!(Lines::start_of_last(body, n), by_index, "{body:?} n={n}");
+            }
+            // no lines asked for: the end, an empty part
+            assert_eq!(Lines::start_of_last(body, 0), body.len(), "{body:?} n=0");
+        }
+    }
+
+    #[test]
+    fn lines_keep_cr_in_the_span_and_drop_it_in_the_text() {
+        let b = "a\r\nb\r\n";
+        let l = Lines::of(b);
+        assert_eq!(&b[l.span(1, 1).unwrap()], "a\r\n");
+        assert_eq!(l.text(1), Some("a"));
+        assert_eq!(&b[l.span(1, 2).unwrap()], b);
+    }
+
+    #[test]
+    fn lines_span_of_the_last_line_with_and_without_newline() {
+        let with = "a\nb\n";
+        assert_eq!(&with[Lines::of(with).span(2, 2).unwrap()], "b\n");
+        let without = "a\nb";
+        assert_eq!(&without[Lines::of(without).span(2, 2).unwrap()], "b");
+        assert_eq!(&without[Lines::of(without).span(1, 2).unwrap()], without);
+    }
+
+    #[test]
+    fn lines_span_is_none_outside_and_never_panics() {
+        let l = Lines::of("a\nb\n");
+        assert_eq!(l.span(0, 1), None);
+        assert_eq!(l.span(2, 1), None);
+        assert_eq!(l.span(1, 3), None);
+        assert_eq!(l.span(3, 3), None);
+        assert_eq!(l.span(u32::MAX, u32::MAX), None);
+        assert_eq!(Lines::of("").span(1, 1), None);
+    }
+
+    #[test]
+    fn lines_line_at_numbers_by_offset() {
+        let b = "ab\ncd\nef";
+        let l = Lines::of(b);
+        assert_eq!(l.line_at(0), 1);
+        assert_eq!(l.line_at(2), 1); // the \n belongs to its line
+        assert_eq!(l.line_at(3), 2);
+        assert_eq!(l.line_at(6), 3);
+        assert_eq!(l.line_at(b.len() + 10), 3);
+        assert_eq!(Lines::of("").line_at(0), 1);
+        // multibyte: offsets are bytes
+        let m = "\u{65e5}\u{672c}\nx";
+        assert_eq!(Lines::of(m).line_at(m.find('x').unwrap()), 2);
+    }
+
+    #[test]
+    fn line_range_rejects_zero_and_reversed() {
+        assert!(matches!(
+            LineRange::new(Some(0), None),
+            Err(CoreError::InvalidLines(_))
+        ));
+        assert!(matches!(
+            LineRange::new(None, Some(0)),
+            Err(CoreError::InvalidLines(_))
+        ));
+        assert!(matches!(
+            LineRange::new(Some(3), Some(2)),
+            Err(CoreError::InvalidLines(_))
+        ));
+        assert!(matches!(
+            LineRange::new(None, None),
+            Err(CoreError::InvalidLines(_))
+        ));
+        let r = LineRange::new(Some(2), Some(2)).unwrap();
+        assert_eq!((r.first(), r.last()), (Some(2), Some(2)));
+        assert!(LineRange::new(Some(2), None).is_ok());
+        assert!(LineRange::new(None, Some(2)).is_ok());
+    }
+
+    #[test]
+    fn excerpt_parse_decides_the_combination() {
+        let req = ReadRequest::default();
+        assert_eq!(Excerpt::parse(&req).unwrap(), Excerpt::whole());
+        let t = ReadRequest {
+            tail_lines: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(
+            Excerpt::parse(&t).unwrap(),
+            Excerpt::Tail(tail(Some(2), None))
+        );
+        let first_only = ReadRequest {
+            first_line: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(Excerpt::parse(&first_only).unwrap(), range(Some(3), None));
+        let last_only = ReadRequest {
+            last_line: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(Excerpt::parse(&last_only).unwrap(), range(None, Some(3)));
+        for mixed in [
+            ReadRequest {
+                first_line: Some(1),
+                tail_lines: Some(1),
+                ..Default::default()
+            },
+            ReadRequest {
+                last_line: Some(1),
+                max_bytes: Some(1),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                Excerpt::parse(&mixed),
+                Err(CoreError::InvalidLines(_))
+            ));
+        }
+        let zero_tail = ReadRequest {
+            tail_lines: Some(0),
+            ..Default::default()
+        };
+        assert!(matches!(
+            Excerpt::parse(&zero_tail),
+            Err(CoreError::InvalidTail(_))
+        ));
+        let zero_line = ReadRequest {
+            first_line: Some(0),
+            ..Default::default()
+        };
+        assert!(matches!(
+            Excerpt::parse(&zero_line),
+            Err(CoreError::InvalidLines(_))
+        ));
+    }
+
+    #[test]
+    fn excerpt_as_tail_tells_the_two_apart() {
+        assert!(Excerpt::whole().as_tail().is_some());
+        assert!(range(Some(1), None).as_tail().is_none());
+    }
+
+    #[test]
+    fn excerpt_span_of_lines() {
+        let b = "a\nb\nc\n";
+        let cut = |e: Excerpt| &b[excerpt_span(b, &e).unwrap()];
+        assert_eq!(cut(range(Some(2), Some(2))), "b\n");
+        assert_eq!(cut(range(Some(3), Some(3))), "c\n");
+        assert_eq!(cut(range(Some(2), None)), "b\nc\n");
+        assert_eq!(cut(range(None, Some(2))), "a\nb\n");
+        assert_eq!(cut(range(Some(1), Some(3))), b);
+    }
+
+    #[test]
+    fn whole_range_is_not_truncated() {
+        let n = note_with("a\nb\nc\n");
+        let v = NoteView::of(n.clone(), &range(Some(1), Some(3))).unwrap();
+        assert!(!v.truncated);
+        assert_eq!(v.body, "a\nb\nc\n");
+        let v = NoteView::of(n.clone(), &range(None, Some(3))).unwrap();
+        assert!(!v.truncated);
+        let v = NoteView::of(n, &range(Some(2), Some(3))).unwrap();
+        assert!(v.truncated);
+        assert_eq!(v.body, "b\nc\n");
+        assert_eq!(v.size, 6);
+    }
+
+    #[test]
+    fn line_range_past_the_note_is_refused_with_the_line_count() {
+        let n = note_with("a\nb\nc\n");
+        for e in [
+            range(Some(1), Some(4)),
+            range(Some(4), None),
+            range(Some(4), Some(5)),
+            range(None, Some(100)),
+        ] {
+            match NoteView::of(n.clone(), &e) {
+                Err(CoreError::InvalidLines(m)) => {
+                    assert!(m.contains("it has 3 lines"), "{m}");
+                }
+                other => panic!("{e:?}: {other:?}"),
+            }
+        }
+        match NoteView::of(n, &range(Some(100), Some(200))) {
+            Err(CoreError::InvalidLines(m)) => {
+                assert_eq!(m, "lines 100-200 are outside the note: it has 3 lines");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_note_with_no_lines_has_no_range() {
+        let n = note_with("");
+        for e in [
+            range(Some(1), Some(1)),
+            range(Some(1), None),
+            range(None, Some(1)),
+        ] {
+            assert!(
+                matches!(NoteView::of(n.clone(), &e), Err(CoreError::InvalidLines(_))),
+                "{e:?}"
+            );
+        }
+        // a tail of an empty note is still fine
+        assert!(NoteView::of(n, &Excerpt::whole()).is_ok());
+    }
+
+    fn probe(prefix: &str) -> PrefixProbe {
+        PrefixProbe::for_listing(prefix, None).unwrap()
+    }
+
+    fn near(p: &PrefixProbe, paths: &[&str]) -> PrefixHint {
+        p.hint(PrefixScan::new(
+            false,
+            paths.iter().map(|s| s.to_string()).collect(),
+        ))
+    }
+
+    #[test]
+    fn probe_for_listing_splits_the_prefix() {
+        let p = probe("projects/foo/");
+        assert_eq!(p.scan_prefix(), "projects/foo");
+        assert_eq!(p.prefix(), "projects/foo/");
+        let p = probe("projects/foobar");
+        assert_eq!(p.scan_prefix(), "projects/foo");
+        let p = probe("projects/");
+        assert_eq!(p.scan_prefix(), "pro");
+        let p = probe("ab");
+        assert_eq!(p.scan_prefix(), "ab");
+        let p = probe("a/b/cdefg");
+        assert_eq!(p.scan_prefix(), "a/b/cde");
+    }
+
+    #[test]
+    fn probe_for_listing_declines() {
+        assert!(PrefixProbe::for_listing("", None).is_none());
+        assert!(PrefixProbe::for_listing("/", None).is_none());
+        assert!(PrefixProbe::for_listing("a//", None).is_none());
+        assert!(PrefixProbe::for_listing("projects/foo/", Some("projects/foo/a")).is_none());
+    }
+
+    #[test]
+    fn hint_names_directories_and_leaves() {
+        let p = probe("projects/foo/");
+        let hint = near(
+            &p,
+            &[
+                "projects/foo-proto/a.md",
+                "projects/foo-proto/b.md",
+                "projects/fool",
+                "projects/foobar/x/y.md",
+            ],
+        );
+        assert_eq!(
+            hint,
+            PrefixHint::Nearby(vec![
+                "projects/foo-proto/".to_string(),
+                "projects/foobar/".to_string(),
+                "projects/fool".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn hint_ranks_by_common_prefix_then_text_and_keeps_five() {
+        let p = probe("x/abcd");
+        let hint = near(
+            &p,
+            &[
+                "x/abcz/1",
+                "x/abc/1",
+                "x/abcd1/1",
+                "x/abca/1",
+                "x/abcb/1",
+                "x/abcc/1",
+                "x/abcd/1",
+            ],
+        );
+        // abcd/ and abcd1/ share 4; then the 3-sharers in text order.
+        assert_eq!(
+            hint,
+            PrefixHint::Nearby(vec![
+                "x/abcd/".to_string(),
+                "x/abcd1/".to_string(),
+                "x/abc/".to_string(),
+                "x/abca/".to_string(),
+                "x/abcb/".to_string(),
+            ])
+        );
+        assert_eq!(PrefixProbe::MAX_NEARBY, 5);
+    }
+
+    #[test]
+    fn hint_ignores_paths_outside_the_parent_and_may_be_empty() {
+        let p = probe("a/foo");
+        assert_eq!(near(&p, &[]), PrefixHint::Nearby(vec![]));
+        assert_eq!(near(&p, &["b/foo"]), PrefixHint::Nearby(vec![]));
+    }
+
+    #[test]
+    fn hint_at_the_root_uses_no_parent() {
+        let p = probe("proj");
+        assert_eq!(
+            near(&p, &["projects/a.md", "projects/b.md", "proj-x"]),
+            PrefixHint::Nearby(vec!["proj-x".to_string(), "projects/".to_string()])
+        );
+    }
+
+    #[test]
+    fn hint_prefix_occupied_wins() {
+        let p = probe("a/foo/");
+        let scan = PrefixScan::new(true, vec!["a/foo-x/1".to_string()]);
+        assert_eq!(p.hint(scan), PrefixHint::PrefixHasNotes);
+    }
+
+    #[test]
+    fn listing_constructors_cannot_contradict() {
+        let l = Listing::empty(PrefixHint::Nearby(vec![]));
+        assert!(l.page().items.is_empty());
+        assert_eq!(l.page().next_cursor, None);
+        let (page, hint) = l.into_parts();
+        assert!(page.items.is_empty());
+        assert_eq!(hint, PrefixHint::Nearby(vec![]));
+        let l = Listing::of_page(PageOut {
+            items: vec![],
+            next_cursor: None,
+        });
+        assert_eq!(l.hint(), &PrefixHint::NotLooked);
     }
 
     #[test]

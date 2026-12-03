@@ -17,9 +17,9 @@ test:
     env -u NOTELET_TEST_DATABASE_URL cargo test -p notelet-mcp
     cargo test -p notelet
 
-# regenerate the tool list in README.md and docs/guides/tools.md
+# regenerate the tool list in README.md and docs/guides/tools.md, and the reason list in docs/guides/onboarding.md
 gen-docs:
-    NOTELET_UPDATE_DOCS=1 cargo test -p notelet-mcp tool_docs_match_router -- --nocapture
+    NOTELET_UPDATE_DOCS=1 cargo test -p notelet-mcp -- --nocapture tool_docs_match_router onboarding_reason_list_matches_the_code
 
 # start the throwaway Postgres for the integration test (127.0.0.1:55433, data in tmpfs)
 pg-up:

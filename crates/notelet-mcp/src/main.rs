@@ -32,7 +32,9 @@
 //! browser view (`/ui/s/<space>/`, HTTP Basic or, with `NOTELET_UI_SECRET`,
 //! a session cookie from a QR-code login, no writes) in [`ui`], rendering
 //! through [`render`]; the signed codes and cookies of that login in
-//! [`ui_login`].
+//! [`ui_login`]; the wire vocabulary shared by the server and the remote
+//! adapter (the body of a failed tool result, and the names of the
+//! validation reasons) in [`wire`].
 //!
 //! ## Spaces
 //!
@@ -116,6 +118,7 @@ mod server;
 mod transfer;
 mod ui;
 mod ui_login;
+mod wire;
 
 use std::sync::Arc;
 

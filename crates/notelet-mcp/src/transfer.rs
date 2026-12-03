@@ -317,9 +317,10 @@ mod tests {
             .unwrap();
         assert_eq!(dry.created, 2);
         assert!(svc
-            .list(None, &[], None, None)
+            .list(None, &[], None, None, notelet_core::ListHint::Skip)
             .await
             .unwrap()
+            .page()
             .items
             .is_empty());
 
