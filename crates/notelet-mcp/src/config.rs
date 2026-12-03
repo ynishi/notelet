@@ -20,7 +20,7 @@
 //! | `NOTELET_UI_SESSION_MAX_DAYS` | days after the first login at which a session ends whatever its use (the absolute limit); a whole number, at least `NOTELET_UI_SESSION_DAYS`. Read only when a secret is set | `30` |
 //! | `NOTELET_BIND` | `host:port` for `serve` | `127.0.0.1:8490` |
 //! | `NOTELET_ACTOR` | (same name rule as actors, checked at startup) `updated_by` for `NOTELET_TOKEN`, and for writes with no credential (`stdio`, `import`, a loopback `serve` without tokens) | `mcp` |
-//! | `NOTELET_FILE_ROOT` | an existing directory (checked by `serve` and `stdio` only) that `to_file` / `from_file` / `note_restore` names are relative to; setting it switches on local mode for `stdio`, and for a loopback `serve` that has a token (see [`crate::files`] and [`crate::server`]). It should be outside any repository checkout, since note bodies are private. Files under it do not record their space: **one root per client registration** | none: no file access |
+//! | `NOTELET_FILE_ROOT` | an existing directory (checked by `serve` and `stdio` only) that `to_file` / `from_file` / `note_restore` names are relative to; setting it switches on local mode for `stdio`, and for a loopback `serve` that has a token (see [`crate::files`] and [`crate::server`]). It should be outside any repository checkout, since note bodies are private. Give an absolute path: the value is used as-is (`~` and `$HOME` are not expanded; a relative path is taken against the working directory of the process). Files under it do not record their space: **one root per client registration** | none: no file access |
 //! | `RUST_LOG` | log filter, read in `main` (`rmcp` is held at `info`, `sqlx` at `warn`, unless named) | `info` |
 //!
 //! # The store decides what a token may carry
@@ -708,7 +708,9 @@ impl Config {
     }
 }
 
-/// `NOTELET_FILE_ROOT`: unset or empty is no file access. Whether the
+/// `NOTELET_FILE_ROOT`: unset or empty is no file access; any other value is
+/// used as-is (`~` and `$HOME` are not expanded, so give an absolute path; a
+/// relative one is taken against the working directory of the process). Whether the
 /// directory exists is checked by [`Config::check_file_root`], which only
 /// `serve` and `stdio` call, so a stale value does not stop `migrate`,
 /// `import`, `export` or `space`.

@@ -67,7 +67,7 @@ export NOTELET_TOKEN=...                        # one shared token (needs NOTELE
 export NOTELET_TOKENS_FILE=~/.notelet/tokens    # one token per client (below); or NOTELET_TOKENS="alpha/dev:<sha256> beta/dev:<sha256>"
 export NOTELET_SPACE=alpha                      # database only: the space when there are no per-token spaces (stdio, loopback serve without tokens, the single NOTELET_TOKEN); required there, there is no default space
 export NOTELET_BIND=127.0.0.1:8490              # default; non-loopback requires a token
-export NOTELET_FILE_ROOT=/path/to/work          # an existing directory outside any repository checkout: switches on local mode (to_file / from_file / note_restore) for stdio, and for a loopback serve with a token; unset = no file access
+export NOTELET_FILE_ROOT=/path/to/work          # an existing directory, as an absolute path (notelet does not expand `~` or `$HOME`), outside any repository checkout: switches on local mode (to_file / from_file / note_restore) for stdio, and for a loopback serve with a token; unset = no file access
 export RUST_LOG=info                            # log level; default info
 notelet-mcp serve                               # streamable HTTP at /mcp, /healthz open
 notelet-mcp stdio                               # one local client over stdin/stdout
