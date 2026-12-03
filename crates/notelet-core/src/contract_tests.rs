@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 
 use crate::domain::{
-    DumpEntry, Filter, Note, NoteMeta, NotePath, NoteView, Page, PageOut, Revision, RevisionMeta,
-    SearchHit, SpaceId, SpaceName, Tail,
+    DumpEntry, Excerpt, Filter, Listing, Note, NotePath, NoteView, Page, PageOut, PrefixHint,
+    PrefixProbe, Revision, RevisionMeta, SearchHit, SpaceId, SpaceName,
 };
 use crate::error::CoreError;
 use crate::port::{NoteRepo, PutResult, Spaces};
@@ -66,9 +66,13 @@ impl NoteRepo for Recording {
         self.count(|c| c.get += 1);
         self.inner.get(path).await
     }
-    async fn get_view(&self, path: &NotePath, tail: &Tail) -> Result<Option<NoteView>, CoreError> {
+    async fn get_view(
+        &self,
+        path: &NotePath,
+        excerpt: &Excerpt,
+    ) -> Result<Option<NoteView>, CoreError> {
         self.count(|c| c.get_view += 1);
-        self.inner.get_view(path, tail).await
+        self.inner.get_view(path, excerpt).await
     }
     async fn put(
         &self,
@@ -93,9 +97,10 @@ impl NoteRepo for Recording {
         prefix: &str,
         filters: &[Filter],
         page: &Page,
-    ) -> Result<PageOut<NoteMeta>, CoreError> {
+        probe: Option<&PrefixProbe>,
+    ) -> Result<Listing, CoreError> {
         self.count(|c| c.list += 1);
-        self.inner.list(prefix, filters, page).await
+        self.inner.list(prefix, filters, page, probe).await
     }
     async fn search(
         &self,
@@ -122,6 +127,17 @@ impl NoteRepo for Recording {
         self.count(|c| c.dump += 1);
         self.inner.dump(prefix, page).await
     }
+}
+
+/// The page of a listing made without a probe (no hint, as the port says).
+async fn page_of(
+    repo: &dyn NoteRepo,
+    prefix: &str,
+    page: &Page,
+) -> PageOut<crate::domain::NoteMeta> {
+    let listing = repo.list(prefix, &[], page, None).await.unwrap();
+    assert_eq!(listing.hint(), &PrefixHint::NotLooked, "no probe, no hint");
+    listing.into_parts().0
 }
 
 fn name(s: &str) -> SpaceName {
@@ -194,7 +210,7 @@ pub(crate) async fn spaces_do_not_mix(spaces: &dyn Spaces, counts: &dyn RowCount
     drop_if_exists(spaces, &name_a).await;
     drop_if_exists(spaces, &name_b).await;
     let page = Page::new(None, None).unwrap();
-    let whole = Tail::whole();
+    let whole = Excerpt::whole();
 
     let a = spaces.create(&name_a).await.unwrap();
     let b = spaces.create(&name_b).await.unwrap();
@@ -224,13 +240,20 @@ pub(crate) async fn spaces_do_not_mix(spaces: &dyn Spaces, counts: &dyn RowCount
     assert_eq!(b_repo.get(&note).await.unwrap(), None);
     assert_eq!(b_repo.get_view(&note, &whole).await.unwrap(), None);
     for prefix in ["", "n/", "n/a"] {
-        assert!(b_repo
-            .list(prefix, &[], &page)
-            .await
-            .unwrap()
-            .items
-            .is_empty());
+        assert!(page_of(&b_repo, prefix, &page).await.items.is_empty());
         assert!(b_repo.dump(prefix, &page).await.unwrap().items.is_empty());
+    }
+    // The hint looks only at B's notes: A's paths are never "nearby", and A's
+    // notes do not make B's prefix occupied.
+    for prefix in ["n/", "n/a", "n/gon", "n/j.md"] {
+        let probe = PrefixProbe::for_listing(prefix, None).unwrap();
+        let hint = b_repo.list(prefix, &[], &page, Some(&probe)).await.unwrap();
+        assert!(hint.page().items.is_empty());
+        assert_eq!(
+            hint.hint(),
+            &PrefixHint::Nearby(vec![]),
+            "A's paths leaked into B's hint for {prefix:?}"
+        );
     }
     for text in ["alpha", "a.md", "gone", "secret"] {
         assert!(b_repo
@@ -261,7 +284,7 @@ pub(crate) async fn spaces_do_not_mix(spaces: &dyn Spaces, counts: &dyn RowCount
     let appended = b_repo.append(&journal, "beta-line", "tb").await.unwrap();
     assert_eq!(appended.version, 1);
     assert_eq!(appended.body, "beta-line");
-    let listed = b_repo.list("", &[], &page).await.unwrap().items;
+    let listed = page_of(&b_repo, "", &page).await.items;
     assert_eq!(
         listed.iter().map(|m| m.path.as_str()).collect::<Vec<_>>(),
         ["n/a.md", "n/j.md"]
@@ -299,7 +322,7 @@ pub(crate) async fn spaces_do_not_mix(spaces: &dyn Spaces, counts: &dyn RowCount
         "B created the revision-only paths",
     )
     .await;
-    let listed = b_repo.list("", &[], &page).await.unwrap().items;
+    let listed = page_of(&b_repo, "", &page).await.items;
     assert_eq!(
         listed.iter().map(|m| m.path.as_str()).collect::<Vec<_>>(),
         ["n/a.md", "n/gone.md", "n/hist.md", "n/j.md"]
@@ -340,10 +363,8 @@ pub(crate) async fn spaces_do_not_mix(spaces: &dyn Spaces, counts: &dyn RowCount
         (j.body.as_str(), j.version),
         ("alpha-line-1\nalpha-line-2\nalpha-line-3", 3)
     );
-    let a_paths: Vec<String> = repo_a
-        .list("", &[], &page)
+    let a_paths: Vec<String> = page_of(&*repo_a, "", &page)
         .await
-        .unwrap()
         .items
         .into_iter()
         .map(|m| m.path.into_string())
@@ -381,14 +402,14 @@ pub(crate) async fn spaces_do_not_mix(spaces: &dyn Spaces, counts: &dyn RowCount
     ));
     assert!(is_space_not_found(repo_a.delete(&journal, 3, "ta").await));
     assert_eq!(repo_a.get(&note).await.unwrap(), None);
-    assert!(repo_a.list("", &[], &page).await.unwrap().items.is_empty());
+    assert!(page_of(&*repo_a, "", &page).await.items.is_empty());
     // B is untouched, and the same name made again is an empty space.
     assert_eq!(b_repo.get(&note).await.unwrap().unwrap().body, "beta-body");
     let a2 = spaces.create(&name_a).await.unwrap();
     assert_ne!(a2.id, a.id, "an id is never reused");
     let repo_a2 = spaces.open(&name_a).await.unwrap().repo;
     assert_eq!(repo_a2.get(&note).await.unwrap(), None);
-    assert!(repo_a2.list("", &[], &page).await.unwrap().items.is_empty());
+    assert!(page_of(&*repo_a2, "", &page).await.items.is_empty());
     assert!(repo_a2.dump("", &page).await.unwrap().items.is_empty());
     for p in [&note, &gone, &gone2] {
         assert!(repo_a2.history(p, 50).await.unwrap().is_empty());
@@ -415,6 +436,92 @@ pub(crate) async fn spaces_do_not_mix(spaces: &dyn Spaces, counts: &dyn RowCount
     spaces.delete(&name_b).await.unwrap();
     assert_eq!(counts.counts(a2.id).await, (0, 0));
     assert_eq!(counts.counts(b.id).await, (0, 0));
+}
+
+/// The hint of an empty listing is the same in every adapter: the same
+/// `Listing` for the same notes, prefix and filters. The judgment is
+/// `PrefixProbe::hint`; this checks that adapters hand it the same facts
+/// (the paths under the scan prefix, whether the prefix has a note with the
+/// filters ignored, `_` in a prefix taken literally, no probe on a later page).
+pub(crate) async fn listing_hint(spaces: &dyn Spaces, tag: &str) {
+    let n = name(&format!("{tag}-h"));
+    drop_if_exists(spaces, &n).await;
+    spaces.create(&n).await.unwrap();
+    let repo = spaces.open(&n).await.unwrap().repo;
+    for (p, by) in [
+        ("projects/foo-proto/a.md", "t"),
+        ("projects/foo-proto/b.md", "bot"),
+        ("projects/foobar/x.md", "t"),
+        ("lists/a.md", "t"),
+    ] {
+        repo.put(&path(p), "body", None, by).await.unwrap();
+    }
+    let page = Page::new(None, None).unwrap();
+    let ask = |prefix: &'static str, filters: Vec<Filter>, cursor: Option<&'static str>| {
+        let repo = repo.clone();
+        let page = Page::new(None, cursor.map(str::to_string)).unwrap();
+        async move {
+            let probe = PrefixProbe::for_listing(prefix, cursor);
+            repo.list(prefix, &filters, &page, probe.as_ref())
+                .await
+                .unwrap()
+        }
+    };
+
+    // A page with notes carries no hint.
+    let l = ask("projects/", vec![], None).await;
+    assert_eq!(l.page().items.len(), 3);
+    assert_eq!(l.hint(), &PrefixHint::NotLooked);
+    // No probe for an empty prefix.
+    let l = ask("", vec![], None).await;
+    assert_eq!(l.page().items.len(), 4);
+    assert_eq!(l.hint(), &PrefixHint::NotLooked);
+
+    // Empty: the near directories, in the rule's order.
+    let l = ask("projects/foo/", vec![], None).await;
+    assert!(l.page().items.is_empty());
+    assert_eq!(
+        l.hint(),
+        &PrefixHint::Nearby(vec![
+            "projects/foo-proto/".to_string(),
+            "projects/foobar/".to_string()
+        ])
+    );
+    // Empty: nothing near.
+    let l = ask("lists/x", vec![], None).await;
+    assert_eq!(l.hint(), &PrefixHint::Nearby(vec![]));
+    // `_` is literal in the prefix (unescaped it would match `foo-`).
+    let l = ask("projects/foo_", vec![], None).await;
+    assert!(
+        matches!(l.hint(), PrefixHint::Nearby(v) if v.len() == 2),
+        "{:?}",
+        l.hint()
+    );
+
+    // The prefix has notes and the filter removed them all.
+    let nobody = Filter::parse("updated_by", "eq", "nobody").unwrap();
+    let l = ask("projects/foo-proto/", vec![nobody.clone()], None).await;
+    assert!(l.page().items.is_empty());
+    assert_eq!(l.hint(), &PrefixHint::PrefixHasNotes);
+    // A filter that matches leaves a page and no hint.
+    let bot = Filter::parse("updated_by", "eq", "bot").unwrap();
+    let l = ask("projects/foo-proto/", vec![bot], None).await;
+    assert_eq!(l.page().items.len(), 1);
+    assert_eq!(l.hint(), &PrefixHint::NotLooked);
+
+    // A later page is never probed.
+    let l = ask("projects/foo/", vec![], Some("zzz")).await;
+    assert_eq!(l.hint(), &PrefixHint::NotLooked);
+
+    // Handing a probe to an adapter with a non-empty page changes nothing.
+    let probe = PrefixProbe::for_listing("projects/", None).unwrap();
+    let l = repo
+        .list("projects/", &[], &page, Some(&probe))
+        .await
+        .unwrap();
+    assert_eq!(l.hint(), &PrefixHint::NotLooked);
+
+    spaces.delete(&n).await.unwrap();
 }
 
 /// Create, list, rename, delete and open by name.

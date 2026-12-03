@@ -241,8 +241,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use notelet_core::domain::{DumpEntry, Field, Filter, FilterValue, Op};
 use notelet_core::{
-    CoreError, Note, NoteMeta, NotePath, NoteRepo, NoteView, Page, PageOut, PutResult, Revision,
-    RevisionMeta, SearchHit, Space, SpaceId, SpaceName, Tail,
+    CoreError, Excerpt, Listing, Note, NoteMeta, NotePath, NoteRepo, NoteView, Page, PageOut,
+    PrefixProbe, PutResult, Revision, RevisionMeta, SearchHit, Space, SpaceId, SpaceName,
 };
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -970,7 +970,8 @@ impl LocalCache {
         let mut cursor = None;
         loop {
             let page = Page::new(Some(Page::MAX_LIMIT), cursor)?;
-            let out = remote.list("", &filters, &page).await?;
+            // The sync wants no hint: no probe.
+            let (out, _) = remote.list("", &filters, &page, None).await?.into_parts();
             let mut wanted = Vec::new();
             for meta in &out.items {
                 top = top.max(Some(meta.updated_at));
@@ -1200,11 +1201,18 @@ impl NoteRepo for LocalCache {
         Ok(got)
     }
 
-    async fn get_view(&self, path: &NotePath, tail: &Tail) -> Result<Option<NoteView>, CoreError> {
+    async fn get_view(
+        &self,
+        path: &NotePath,
+        excerpt: &Excerpt,
+    ) -> Result<Option<NoteView>, CoreError> {
         if self.serves_from_mirror() {
-            return Ok(self.held(path).map(|n| NoteView::of(n, tail)));
+            return self
+                .held(path)
+                .map(|n| NoteView::of(n, excerpt))
+                .transpose();
         }
-        let got = self.remote().await?.get_view(path, tail).await?;
+        let got = self.remote().await?.get_view(path, excerpt).await?;
         if got.is_none() {
             self.forget(path, None).await;
         }
@@ -1263,11 +1271,15 @@ impl NoteRepo for LocalCache {
         prefix: &str,
         filters: &[Filter],
         page: &Page,
-    ) -> Result<PageOut<NoteMeta>, CoreError> {
+        probe: Option<&PrefixProbe>,
+    ) -> Result<Listing, CoreError> {
         if self.serves_from_mirror() {
-            return Ok(locked(&self.core.mirror).list(prefix, filters, page));
+            return Ok(locked(&self.core.mirror).list(prefix, filters, page, probe));
         }
-        self.remote().await?.list(prefix, filters, page).await
+        self.remote()
+            .await?
+            .list(prefix, filters, page, probe)
+            .await
     }
 
     async fn search(
@@ -1443,7 +1455,13 @@ mod tests {
         /// What a listing of everything says now.
         async fn metas(&self) -> Vec<NoteMeta> {
             let page = Page::new(None, None).unwrap();
-            self.inner.list("", &[], &page).await.unwrap().items
+            self.inner
+                .list("", &[], &page, None)
+                .await
+                .unwrap()
+                .into_parts()
+                .0
+                .items
         }
     }
 
@@ -1458,11 +1476,11 @@ mod tests {
         async fn get_view(
             &self,
             path: &NotePath,
-            tail: &Tail,
+            excerpt: &Excerpt,
         ) -> Result<Option<NoteView>, CoreError> {
             self.up()?;
             self.gets.fetch_add(1, Ordering::Relaxed);
-            self.inner.get_view(path, tail).await
+            self.inner.get_view(path, excerpt).await
         }
         async fn put(
             &self,
@@ -1497,10 +1515,11 @@ mod tests {
             prefix: &str,
             filters: &[Filter],
             page: &Page,
-        ) -> Result<PageOut<NoteMeta>, CoreError> {
+            probe: Option<&PrefixProbe>,
+        ) -> Result<Listing, CoreError> {
             self.up()?;
             locked(&self.lists).push(filters.to_vec());
-            let out = self.inner.list(prefix, filters, page).await?;
+            let out = self.inner.list(prefix, filters, page, probe).await?;
             Ok(gated(&self.list_gate, out).await)
         }
         async fn search(
@@ -1546,6 +1565,16 @@ mod tests {
         Page::new(None, None).unwrap()
     }
 
+    /// The notes a listing of everything shows (no hint asked for).
+    async fn listed(repo: &dyn NoteRepo) -> Vec<NoteMeta> {
+        repo.list("", &[], &page(), None)
+            .await
+            .unwrap()
+            .into_parts()
+            .0
+            .items
+    }
+
     /// A cache with a spy remote connected, mirror empty.
     async fn fixture() -> (Arc<Spy>, LocalCache) {
         let spy = Arc::new(Spy::default());
@@ -1587,12 +1616,12 @@ mod tests {
         let got = cache.get(&p("a/1.md")).await.unwrap().unwrap();
         assert_eq!((got.body.as_str(), got.version), ("one", 1));
         let view = cache
-            .get_view(&p("a/1.md"), &Tail::whole())
+            .get_view(&p("a/1.md"), &Excerpt::whole())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(view.body, "one");
-        assert_eq!(cache.list("", &[], &page()).await.unwrap().items.len(), 1);
+        assert_eq!(listed(&cache).await.len(), 1);
         assert_eq!(
             cache.search("one", "", &page()).await.unwrap().items.len(),
             1
@@ -1604,6 +1633,66 @@ mod tests {
         cache.sync_once().await.unwrap();
         let got = cache.get(&p("a/1.md")).await.unwrap().unwrap();
         assert_eq!((got.body.as_str(), got.version), ("two", 2));
+    }
+
+    #[tokio::test]
+    async fn the_mirror_answers_line_ranges_and_nearby_without_asking_the_remote() {
+        let (spy, cache) = fixture().await;
+        other(&spy, "projects/foo-proto/a.md", "l1\nl2\nl3\n").await;
+        cache.sync_once().await.unwrap();
+        assert!(cache.is_filled());
+        let gets = spy.gets();
+        let lists = locked(&spy.lists).len();
+
+        // a line range is cut from the mirror by NoteView::of
+        let range = |f, l| Excerpt::Lines(notelet_core::LineRange::new(f, l).unwrap());
+        let v = cache
+            .get_view(&p("projects/foo-proto/a.md"), &range(Some(2), Some(3)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (v.body.as_str(), v.truncated, v.size),
+            ("l2\nl3\n", true, 9)
+        );
+        let outside = cache
+            .get_view(&p("projects/foo-proto/a.md"), &range(Some(4), None))
+            .await
+            .unwrap_err();
+        assert!(matches!(outside, CoreError::InvalidLines(_)), "{outside:?}");
+        assert!(outside.to_string().contains("it has 3 lines"), "{outside}");
+        assert!(cache
+            .get_view(&p("projects/none.md"), &range(Some(1), None))
+            .await
+            .unwrap()
+            .is_none());
+
+        // an empty listing is judged by PrefixProbe::hint over the mirror's paths
+        let probe = PrefixProbe::for_listing("projects/foo/", None).unwrap();
+        let l = cache
+            .list("projects/foo/", &[], &page(), Some(&probe))
+            .await
+            .unwrap();
+        assert!(l.page().items.is_empty());
+        assert_eq!(
+            l.hint(),
+            &notelet_core::PrefixHint::Nearby(vec!["projects/foo-proto/".to_string()])
+        );
+        let none = PrefixProbe::for_listing("lists/x", None).unwrap();
+        let l = cache
+            .list("lists/x", &[], &page(), Some(&none))
+            .await
+            .unwrap();
+        assert_eq!(l.hint(), &notelet_core::PrefixHint::Nearby(vec![]));
+        // no probe, no hint
+        let l = cache
+            .list("projects/foo/", &[], &page(), None)
+            .await
+            .unwrap();
+        assert_eq!(l.hint(), &notelet_core::PrefixHint::NotLooked);
+
+        assert_eq!(spy.gets(), gets, "answered from the mirror");
+        assert_eq!(locked(&spy.lists).len(), lists, "answered from the mirror");
     }
 
     #[tokio::test]
@@ -1812,7 +1901,7 @@ mod tests {
         cache.clear_remote();
         assert!(!cache.is_connected());
         assert_eq!(cache.get(&p("a/1.md")).await.unwrap().unwrap().body, "one");
-        assert_eq!(cache.list("", &[], &page()).await.unwrap().items.len(), 1);
+        assert_eq!(listed(&cache).await.len(), 1);
         for err in [
             cache
                 .put(&p("a/1.md"), "x", Some(1), "me")
@@ -1831,7 +1920,7 @@ mod tests {
         let empty = LocalCache::new(None).await;
         let err = empty.get(&p("a/1.md")).await.unwrap_err();
         assert!(is_storage(&err), "{err}");
-        assert!(empty.list("", &[], &page()).await.is_err());
+        assert!(empty.list("", &[], &page(), None).await.is_err());
     }
 
     #[tokio::test]
@@ -1878,7 +1967,7 @@ mod tests {
         let reader = LocalCache::new(Some(DiskCache::open(tmp.0.clone()).unwrap())).await;
         assert!(reader.is_filled());
         assert!(!reader.is_connected());
-        let notes = reader.list("", &[], &page()).await.unwrap().items;
+        let notes = listed(&reader).await;
         assert_eq!(notes.len(), 4);
         let got = reader.get(&p("a/4.md")).await.unwrap().unwrap();
         assert_eq!((got.body.as_str(), got.version), ("four", 1));
@@ -1890,7 +1979,7 @@ mod tests {
         // the writer's file is intact and has the hw, the reader's change is not in it
         drop((writer, reader));
         let next = LocalCache::new(Some(DiskCache::open(tmp.0.clone()).unwrap())).await;
-        assert_eq!(next.list("", &[], &page()).await.unwrap().items.len(), 4);
+        assert_eq!(listed(&next).await.len(), 4);
         assert!(locked(&next.core.state).hw.is_some());
     }
 
@@ -2419,11 +2508,11 @@ mod tests {
         let (one, page) = (p("a/1.md"), page());
         let (a, b, c) = tokio::join!(
             cache.get(&one),
-            cache.list("", &[], &page),
+            cache.list("", &[], &page, None),
             cache.history(&one, 5),
         );
         assert_eq!(a.unwrap().unwrap().body, "one");
-        assert_eq!(b.unwrap().items.len(), 1);
+        assert_eq!(b.unwrap().page().items.len(), 1);
         assert!(c.unwrap().is_empty());
         assert_eq!(attempts.load(Ordering::Relaxed), 1, "single flight");
         cache.close().await;
@@ -2591,14 +2680,14 @@ mod tests {
         let gets = spy.gets();
         let read = tokio::time::timeout(PROMPT, async {
             let got = cache.get(&p("a/2.md")).await.unwrap().unwrap();
-            let view = cache.get_view(&p("a/1.md"), &Tail::whole()).await;
-            let listed = cache.list("", &[], &page()).await.unwrap();
-            (got, view.unwrap().unwrap(), listed)
+            let view = cache.get_view(&p("a/1.md"), &Excerpt::whole()).await;
+            let all = listed(&cache).await;
+            (got, view.unwrap().unwrap(), all)
         })
         .await
         .expect("the read waited for the fill");
         assert_eq!(read.0.body, "body");
-        assert_eq!(read.2.items.len(), 3);
+        assert_eq!(read.2.len(), 3);
         assert!(spy.gets() >= gets + 2, "both reads went to the remote");
         assert!(!cache.is_filled(), "the fill is still held");
 
@@ -2650,7 +2739,7 @@ mod tests {
             }
         });
 
-        let got = tokio::time::timeout(PROMPT, cache.get_view(&p("a/1.md"), &Tail::whole()))
+        let got = tokio::time::timeout(PROMPT, cache.get_view(&p("a/1.md"), &Excerpt::whole()))
             .await
             .expect("the read waited for more than the connect");
         assert_eq!(got.unwrap().unwrap().body, "body");

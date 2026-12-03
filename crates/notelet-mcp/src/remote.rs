@@ -87,16 +87,30 @@
 //! # Errors
 //!
 //! The remote answers a domain error as a failed tool result whose text is
-//! `{ "kind", "message" }` (plus `current_version` / `expected_version` on a
-//! conflict). It is mapped back: `Conflict` -> [`CoreError::VersionConflict`]
+//! an [`ErrorBody`]: `{ "kind", "message" }` (plus `current_version` /
+//! `expected_version` on a conflict, and `reason` / `detail` on a
+//! validation error), read here with the same type the server writes. A text
+//! that is JSON but does not fit that type (no `kind`, a field of the wrong
+//! type) is not given up on: `kind` (`"Unknown"` when missing), `message` and
+//! the version fields are read from the JSON as far as they have the right
+//! type, so one odd field does not hide the rest; a text that is not JSON at
+//! all is [`CoreError::Storage`] holding it. It is
+//! mapped back: `Conflict` -> [`CoreError::VersionConflict`]
 //! keeping `current_version` and `expected_version`; `NotFound` ->
 //! [`CoreError::NotFound`] (naming the path asked for); `SpaceNotFound` ->
 //! [`CoreError::SpaceNotFound`] (the space of this process's token was
 //! deleted on the remote: a kind of its own, so that it is not taken for a
-//! missing note); `Validation` ->
-//! [`CoreError::InvalidPath`], [`CoreError::InvalidFilter`] or
-//! [`CoreError::InvalidTail`] or [`CoreError::InvalidLimit`], told apart by the prefix of the message,
-//! which is the `Display` of the original error. Everything else (`Internal`,
+//! missing note); `Validation` -> the validation error of the kind the
+//! answer names. The order is one, in `restore_validation`: the `reason`
+//! first (a [`ValidationKind`] this build knows, with the answer's `detail`);
+//! only when there is none (a remote older than the field) or it is not
+//! known (a later remote added a kind), the prefix of the `message`, which is
+//! the `Display` of the original error, derived from [`ValidationKind::ALL`]
+//! and not written out here; and when no prefix fits, [`CoreError::InvalidPath`]
+//! holding the message. One reading changed with the prefixes derived from the
+//! core: an older remote's `invalid space name: ` is now
+//! [`CoreError::InvalidSpaceName`] (it was an `InvalidPath`), and
+//! `invalid lines: ` is [`CoreError::InvalidLines`]. Everything else (`Internal`,
 //! an unreadable answer, a transport or protocol failure, a closed
 //! connection) is [`CoreError::Storage`] whose `source()` is the cause
 //! ([`RemoteFailure`] for what the remote said, the rmcp `ServiceError` for
@@ -134,6 +148,22 @@
 //!   between the two calls is a [`CoreError::VersionConflict`] from the
 //!   remote; there is no retry.
 //!
+//! * `get_view` of a **line range** reads the whole note with `note_get` and
+//!   cuts it here with `NoteView::of`; the line arguments are not sent. An
+//!   older remote does not know `first_line` and would answer the whole body
+//!   with `truncated: false`, so cutting here gives the same answer whatever
+//!   the remote's version, and the cut stays in one place. A tail is still
+//!   sent as `tail_lines` / `max_bytes` (the remote cuts it with the same
+//!   function).
+//! * `list` sends no probe and no "skip" flag; the remote's service decides
+//!   whether to look at an empty page (its `note_list` always does, so a
+//!   caller's `ListHint::Skip` saves nothing over a remote: the remote may
+//!   look and the answer is ignored) and answers `nearby` when it did. That is read only when
+//!   the caller handed a probe and the page is empty, as
+//!   `PrefixHint::Nearby` (an answer with no `nearby`, or an older remote, is
+//!   `NotLooked`). `PrefixHasNotes` is not on the wire, so across a remote it
+//!   reads as `NotLooked`: the answer only has an empty list.
+//!
 //! The extra reads make `append` and `delete` two round trips and not
 //! atomic with respect to other writers beyond what is described above.
 
@@ -144,8 +174,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use notelet_core::domain::{DumpEntry, Filter, FilterValue, WriteOutcome};
 use notelet_core::{
-    CoreError, Note, NoteMeta, NotePath, NoteRepo, NoteView, Page, PageOut, PutResult, Revision,
-    RevisionMeta, SearchHit, Space, Tail,
+    CoreError, Excerpt, Listing, Note, NoteMeta, NotePath, NoteRepo, NoteView, Page, PageOut,
+    PrefixHint, PrefixProbe, PutResult, Revision, RevisionMeta, SearchHit, Space, ValidationKind,
 };
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResult, ClientConfig, ClientRequest,
@@ -160,6 +190,17 @@ use serde_json::{json, Value};
 
 use crate::local_cache::Connected;
 use crate::server::SpaceAnswer;
+use crate::wire::{self, ErrorBody, ErrorKind};
+
+/// What the remote's `note_list` answers: the page, and `nearby` when the
+/// remote looked at an empty first page.
+#[derive(Debug, serde::Deserialize)]
+struct ListWire {
+    items: Vec<NoteMeta>,
+    next_cursor: Option<String>,
+    #[serde(default)]
+    nearby: Option<Vec<String>>,
+}
 
 /// What the remote reported for a failed tool call that has no
 /// [`CoreError`] of its own (`Internal`, or an answer that did not parse).
@@ -446,13 +487,17 @@ fn decode_error(r: &CallToolResult, path: Option<&str>, expected: Option<i64>) -
         .iter()
         .filter_map(|c| c.as_text().map(|t| t.text.as_str()))
         .collect();
-    let Ok(body) = serde_json::from_str::<Value>(&text) else {
-        return failure("Unknown", text);
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return failure(ErrorKind::UNKNOWN, text);
     };
-    let kind = body["kind"].as_str().unwrap_or("Unknown");
-    let message = body["message"].as_str().unwrap_or("").to_string();
-    match kind {
-        "NotFound" => CoreError::NotFound(path.map_or_else(
+    // The typed body when the answer fits it; otherwise whatever `kind`,
+    // `message` and the version fields can still be read from the JSON (a
+    // field of the wrong type is ignored, as it always was).
+    let body = serde_json::from_value::<ErrorBody>(value.clone())
+        .unwrap_or_else(|_| ErrorBody::lenient(&value));
+    let message = body.message.clone();
+    match &body.kind {
+        ErrorKind::NotFound => CoreError::NotFound(path.map_or_else(
             || {
                 message
                     .strip_prefix("not found: ")
@@ -461,34 +506,66 @@ fn decode_error(r: &CallToolResult, path: Option<&str>, expected: Option<i64>) -
             },
             str::to_string,
         )),
-        "SpaceNotFound" => CoreError::SpaceNotFound(
+        ErrorKind::SpaceNotFound => CoreError::SpaceNotFound(
             message
                 .strip_prefix("space not found: ")
                 .unwrap_or(&message)
                 .to_string(),
         ),
-        "Conflict" => match body["current_version"].as_i64() {
+        ErrorKind::Conflict => match body.current_version {
             Some(current) => CoreError::VersionConflict {
                 path: path.unwrap_or_default().to_string(),
-                expected: body.get("expected_version").map_or(expected, Value::as_i64),
+                expected: body.expected_version.unwrap_or(expected),
                 current,
             },
-            None => failure(kind, message),
+            None => failure(ErrorKind::Conflict.as_str(), message),
         },
-        "Validation" => {
-            let strip = |prefix: &str| message.strip_prefix(prefix).map(str::to_string);
-            if let Some(m) = strip("invalid filter: ") {
-                CoreError::InvalidFilter(m)
-            } else if let Some(m) = strip("invalid tail: ") {
-                CoreError::InvalidTail(m)
-            } else if let Some(m) = strip("invalid limit: ") {
-                CoreError::InvalidLimit(m)
-            } else {
-                CoreError::InvalidPath(strip("invalid path: ").unwrap_or(message))
-            }
-        }
-        other => failure(other, message),
+        ErrorKind::Validation => restore_validation(&body),
+        // `Internal`, `File` and a kind this build does not know: the remote's
+        // own words, under the name it gave
+        other => failure(other.as_str(), message),
     }
+}
+
+/// The [`CoreError`] a remote's `kind: "Validation"` answer stands for. The
+/// one place that decides it, in this order:
+///
+/// 1. `reason` is a kind this build knows ([`wire::kind_of_reason`]): that
+///    kind, with the answer's `detail`; an answer with no `detail` gives the
+///    `message` without that kind's `Display` prefix, so the prefix is not
+///    shown twice.
+/// 2. No `reason` (a remote older than the field) or one this build does not
+///    know (a later remote added a kind): read the `message` by the prefix of
+///    each kind's `Display`, derived from [`ValidationKind::ALL`] and
+///    [`CoreError::validation`], so the text of the prefixes lives in
+///    `notelet_core::error` and nowhere else.
+/// 3. Neither fits: [`CoreError::InvalidPath`] holding the message, as before.
+fn restore_validation(body: &ErrorBody) -> CoreError {
+    if let Some(kind) = body.reason.as_deref().and_then(wire::kind_of_reason) {
+        let detail = body.detail.clone().unwrap_or_else(|| {
+            let prefix = display_prefix(kind);
+            body.message
+                .strip_prefix(prefix.as_str())
+                .unwrap_or(&body.message)
+                .to_string()
+        });
+        return CoreError::validation(kind, detail);
+    }
+    ValidationKind::ALL
+        .iter()
+        .find_map(|&kind| {
+            let prefix = display_prefix(kind);
+            body.message
+                .strip_prefix(prefix.as_str())
+                .map(|detail| CoreError::validation(kind, detail.to_string()))
+        })
+        .unwrap_or_else(|| CoreError::InvalidPath(body.message.clone()))
+}
+
+/// The text `Display` puts before the detail of a validation error of `kind`
+/// (`invalid lines: `), taken from the core and not written out here.
+fn display_prefix(kind: ValidationKind) -> String {
+    CoreError::validation(kind, String::new()).to_string()
 }
 
 /// `Some(NotFound)` -> `None`, any other error stays.
@@ -537,7 +614,22 @@ impl NoteRepo for RemoteNoteRepo {
         Ok(absent(r)?.map(note_of))
     }
 
-    async fn get_view(&self, path: &NotePath, tail: &Tail) -> Result<Option<NoteView>, CoreError> {
+    async fn get_view(
+        &self,
+        path: &NotePath,
+        excerpt: &Excerpt,
+    ) -> Result<Option<NoteView>, CoreError> {
+        // A tail the remote can cut itself. A line range it cannot be asked
+        // for (an older remote does not know `first_line` and would answer
+        // the whole body as if it were what was asked): the whole note is
+        // read and cut here, by the same `NoteView::of`.
+        let Some(tail) = excerpt.as_tail() else {
+            return self
+                .get(path)
+                .await?
+                .map(|note| NoteView::of(note, excerpt))
+                .transpose();
+        };
         let r = self
             .call(
                 "note_get",
@@ -628,19 +720,36 @@ impl NoteRepo for RemoteNoteRepo {
         prefix: &str,
         filters: &[Filter],
         page: &Page,
-    ) -> Result<PageOut<NoteMeta>, CoreError> {
-        self.call(
-            "note_list",
-            json!({
-                "prefix": prefix,
-                "filters": filters.iter().map(filter_json).collect::<Vec<_>>(),
-                "limit": page.limit,
-                "cursor": page.cursor,
-            }),
-            None,
-            None,
-        )
-        .await
+        probe: Option<&PrefixProbe>,
+    ) -> Result<Listing, CoreError> {
+        // The probe is not sent: the remote's own service decides whether to
+        // look. Its `nearby` is read only when a probe was asked for, as the
+        // port says, so an answer that has one for a caller that did not
+        // want it is `NotLooked`.
+        let answer: ListWire = self
+            .call(
+                "note_list",
+                json!({
+                    "prefix": prefix,
+                    "filters": filters.iter().map(filter_json).collect::<Vec<_>>(),
+                    "limit": page.limit,
+                    "cursor": page.cursor,
+                }),
+                None,
+                None,
+            )
+            .await?;
+        let out = PageOut {
+            items: answer.items,
+            next_cursor: answer.next_cursor,
+        };
+        if probe.is_some() && out.items.is_empty() {
+            return Ok(Listing::empty(match answer.nearby {
+                Some(v) => PrefixHint::Nearby(v),
+                None => PrefixHint::NotLooked,
+            }));
+        }
+        Ok(Listing::of_page(out))
     }
 
     async fn search(
@@ -1132,40 +1241,191 @@ mod tests {
         }
         repo.put(&p("other/z.md"), "z", None, "x").await.unwrap();
 
-        let first = repo
-            .list("l/", &[], &Page::new(Some(2), None).unwrap())
-            .await
-            .unwrap();
+        let first = listed(&repo, "l/", &[], &Page::new(Some(2), None).unwrap()).await;
         let paths: Vec<_> = first.items.iter().map(|m| m.path.as_str()).collect();
         assert_eq!(paths, ["l/a.md", "l/b.md"]);
         assert_eq!(first.next_cursor.as_deref(), Some("l/b.md"));
 
-        let second = repo
-            .list("l/", &[], &Page::new(Some(2), first.next_cursor).unwrap())
-            .await
-            .unwrap();
+        let second = listed(
+            &repo,
+            "l/",
+            &[],
+            &Page::new(Some(2), first.next_cursor).unwrap(),
+        )
+        .await;
         let paths: Vec<_> = second.items.iter().map(|m| m.path.as_str()).collect();
         assert_eq!(paths, ["l/c.md", "l/d.md"]);
 
-        let last = repo
-            .list("l/", &[], &Page::new(Some(2), second.next_cursor).unwrap())
-            .await
-            .unwrap();
+        let last = listed(
+            &repo,
+            "l/",
+            &[],
+            &Page::new(Some(2), second.next_cursor).unwrap(),
+        )
+        .await;
         assert_eq!(last.items.len(), 1);
         assert!(last.next_cursor.is_none());
 
         let by = Filter::parse("updated_by", "eq", "alice").unwrap();
-        let all = repo
-            .list("", &[by], &Page::new(None, None).unwrap())
-            .await
-            .unwrap();
+        let all = listed(&repo, "", &[by], &Page::new(None, None).unwrap()).await;
         assert_eq!(all.items.len(), 6);
         let since = Filter::parse("updated_at", "gt", "2999-01-01T00:00:00Z").unwrap();
-        let none = repo
-            .list("", &[since], &Page::new(None, None).unwrap())
+        let none = listed(&repo, "", &[since], &Page::new(None, None).unwrap()).await;
+        assert!(none.items.is_empty());
+    }
+
+    /// The page of a listing made without a probe.
+    async fn listed(
+        repo: &RemoteNoteRepo,
+        prefix: &str,
+        filters: &[Filter],
+        page: &Page,
+    ) -> PageOut<NoteMeta> {
+        repo.list(prefix, filters, page, None)
+            .await
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    /// A remote over a memory store whose every request body is kept, so a
+    /// test can see what was (not) sent.
+    async fn recording_fixture() -> (RemoteNoteRepo, Arc<std::sync::Mutex<Vec<String>>>) {
+        let mem = Arc::new(MemoryNoteRepo::default());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let router = crate::server::build_router(&alpha_access(mem), &config()).layer(
+            axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let log = log.clone();
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let bytes = axum::body::to_bytes(body, usize::MAX)
+                            .await
+                            .unwrap_or_default();
+                        log.lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&bytes).into_owned());
+                        next.run(axum::extract::Request::from_parts(
+                            parts,
+                            axum::body::Body::from(bytes),
+                        ))
+                        .await
+                    }
+                },
+            ),
+        );
+        let url = serve(router).await;
+        let repo = RemoteNoteRepo::connect(&url, Some(TOKEN)).await.unwrap();
+        (repo, seen)
+    }
+
+    #[tokio::test]
+    async fn a_line_range_is_cut_here_and_no_line_argument_is_sent() {
+        let (repo, seen) = recording_fixture().await;
+        repo.put(&p("n/l.md"), "l1\nl2\nl3\n", None, "x")
             .await
             .unwrap();
-        assert!(none.items.is_empty());
+        let range = |f, l| Excerpt::Lines(notelet_core::LineRange::new(f, l).unwrap());
+
+        let v = repo
+            .get_view(&p("n/l.md"), &range(Some(2), Some(2)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.body, "l2\n");
+        assert!(v.truncated);
+        assert_eq!(v.size, 9);
+        let all = repo
+            .get_view(&p("n/l.md"), &range(Some(1), Some(3)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!all.truncated);
+        // outside the note: refused here, with the line count
+        let e = repo
+            .get_view(&p("n/l.md"), &range(Some(9), None))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, CoreError::InvalidLines(_)), "{e:?}");
+        assert!(e.to_string().contains("it has 3 lines"), "{e}");
+        assert!(repo
+            .get_view(&p("n/none.md"), &range(Some(1), None))
+            .await
+            .unwrap()
+            .is_none());
+
+        let bodies = seen.lock().unwrap().join("\n");
+        assert!(bodies.contains("note_get"), "{bodies}");
+        assert!(
+            !bodies.contains("first_line") && !bodies.contains("last_line"),
+            "a line argument was sent to the remote: {bodies}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nearby_is_read_only_when_a_probe_was_given() {
+        let (_mem, repo) = fixture().await;
+        repo.put(&p("projects/foo-proto/a.md"), "x", None, "x")
+            .await
+            .unwrap();
+        let page = Page::new(None, None).unwrap();
+        let probe = PrefixProbe::for_listing("projects/foo/", None).unwrap();
+
+        // asked for: the remote's nearby is the hint
+        let l = repo
+            .list("projects/foo/", &[], &page, Some(&probe))
+            .await
+            .unwrap();
+        assert!(l.page().items.is_empty());
+        assert_eq!(
+            l.hint(),
+            &PrefixHint::Nearby(vec!["projects/foo-proto/".to_string()])
+        );
+
+        // not asked for: the remote still sends nearby, and it is not read
+        let l = repo.list("projects/foo/", &[], &page, None).await.unwrap();
+        assert!(l.page().items.is_empty());
+        assert_eq!(l.hint(), &PrefixHint::NotLooked);
+
+        // asked for, but the remote says nothing (it did not look: a later
+        // page): NotLooked
+        let later = Page::new(None, Some("zzz".into())).unwrap();
+        let l = repo
+            .list("projects/foo/", &[], &later, Some(&probe))
+            .await
+            .unwrap();
+        assert_eq!(l.hint(), &PrefixHint::NotLooked);
+
+        // PrefixHasNotes is not on the wire: it reads as NotLooked
+        let probe = PrefixProbe::for_listing("projects/foo-proto/", None).unwrap();
+        let nobody = Filter::parse("updated_by", "eq", "nobody").unwrap();
+        let l = repo
+            .list("projects/foo-proto/", &[nobody], &page, Some(&probe))
+            .await
+            .unwrap();
+        assert!(l.page().items.is_empty());
+        assert_eq!(l.hint(), &PrefixHint::NotLooked);
+
+        // a page that is not empty has no hint either
+        let probe = PrefixProbe::for_listing("projects/", None).unwrap();
+        let l = repo
+            .list("projects/", &[], &page, Some(&probe))
+            .await
+            .unwrap();
+        assert_eq!(l.page().items.len(), 1);
+        assert_eq!(l.hint(), &PrefixHint::NotLooked);
+    }
+
+    #[test]
+    fn a_list_answer_without_nearby_reads() {
+        let w: ListWire =
+            serde_json::from_value(json!({"items": [], "next_cursor": null})).unwrap();
+        assert_eq!(w.nearby, None);
+        let w: ListWire =
+            serde_json::from_value(json!({"items": [], "next_cursor": null, "nearby": []}))
+                .unwrap();
+        assert_eq!(w.nearby, Some(vec![]));
     }
 
     #[tokio::test]
@@ -1176,7 +1436,7 @@ mod tests {
             Ok(0)
         ));
         // a tail read is passed through
-        let last_line = Tail::new(Some(1), None).unwrap();
+        let last_line = Excerpt::Tail(notelet_core::Tail::new(Some(1), None).unwrap());
         repo.put(&p("n/t.md"), "l1\nl2\n", None, "x").await.unwrap();
         let v = repo
             .get_view(&p("n/t.md"), &last_line)
@@ -1187,13 +1447,13 @@ mod tests {
         assert!(v.truncated);
         assert_eq!(v.size, 6);
         assert!(repo
-            .get_view(&p("n/none.md"), &Tail::whole())
+            .get_view(&p("n/none.md"), &Excerpt::whole())
             .await
             .unwrap()
             .is_none());
         // a prefix that is not a path
         assert!(matches!(
-            repo.list("../x", &[], &Page::new(None, None).unwrap())
+            repo.list("../x", &[], &Page::new(None, None).unwrap(), None)
                 .await,
             Err(CoreError::InvalidPath(_))
         ));
@@ -1378,28 +1638,110 @@ mod tests {
             (CoreError::InvalidPath("x".into()), "invalid path: "),
             (CoreError::InvalidFilter("x".into()), "invalid filter: "),
             (CoreError::InvalidTail("x".into()), "invalid tail: "),
+            (CoreError::InvalidLines("x".into()), "invalid lines: "),
             (CoreError::InvalidLimit("x".into()), "invalid limit: "),
+            (
+                CoreError::InvalidSpaceName("x".into()),
+                "invalid space name: ",
+            ),
         ] {
             assert!(err.to_string().starts_with(prefix), "{err}");
         }
         let v = |m: &str| failed(&json!({"kind": "Validation", "message": m}).to_string());
+        // an answer with no `reason` (an older remote): every kind is told by
+        // its prefix, the ones the core derives
+        for &kind in ValidationKind::ALL {
+            let message = CoreError::validation(kind, "bad".into()).to_string();
+            let back = decode_error(&v(&message), None, None);
+            assert_eq!(back.validation_kind(), Some(kind), "{message}");
+            assert_eq!(back.detail(), Some("bad"), "{message}");
+        }
         assert!(matches!(
-            decode_error(&v("invalid path: bad"), None, None),
-            CoreError::InvalidPath(m) if m == "bad"
+            decode_error(&v("invalid space name: bad"), None, None),
+            CoreError::InvalidSpaceName(m) if m == "bad"
         ));
+        // no prefix fits: an InvalidPath holding the message, as before
         assert!(matches!(
-            decode_error(&v("invalid filter: bad"), None, None),
-            CoreError::InvalidFilter(m) if m == "bad"
+            decode_error(&v("something else"), None, None),
+            CoreError::InvalidPath(m) if m == "something else"
         ));
-        assert!(matches!(
-            decode_error(&v("invalid tail: bad"), None, None),
-            CoreError::InvalidTail(m) if m == "bad"
-        ));
-        assert!(matches!(
-            decode_error(&v("invalid limit: bad"), None, None),
-            CoreError::InvalidLimit(m) if m == "bad"
-        ));
+    }
 
+    #[test]
+    fn a_reason_is_read_before_the_prefix() {
+        let with = |body: serde_json::Value| failed(&body.to_string());
+        // a known reason: that kind, with the answer's detail
+        let r = with(json!({
+            "kind": "Validation", "message": "invalid lines: x", "reason": "lines", "detail": "x"
+        }));
+        assert!(matches!(decode_error(&r, None, None), CoreError::InvalidLines(m) if m == "x"));
+        // a known reason wins over a message that reads as another kind
+        let r = with(json!({
+            "kind": "Validation", "message": "invalid path: z", "reason": "tail", "detail": "z"
+        }));
+        assert!(matches!(decode_error(&r, None, None), CoreError::InvalidTail(m) if m == "z"));
+        // an unknown reason (a later remote): the prefix of the message
+        let r = with(json!({
+            "kind": "Validation", "message": "invalid filter: bad", "reason": "future", "detail": "bad"
+        }));
+        assert!(matches!(decode_error(&r, None, None), CoreError::InvalidFilter(m) if m == "bad"));
+        // an unknown reason and no prefix: InvalidPath
+        let r = with(json!({
+            "kind": "Validation", "message": "odd", "reason": "future"
+        }));
+        assert!(matches!(decode_error(&r, None, None), CoreError::InvalidPath(m) if m == "odd"));
+    }
+
+    #[test]
+    fn a_known_reason_without_detail_does_not_repeat_the_prefix() {
+        let with = |body: serde_json::Value| failed(&body.to_string());
+        for &kind in ValidationKind::ALL {
+            let message = CoreError::validation(kind, "bad".into()).to_string();
+            let r = with(json!({
+                "kind": "Validation", "message": message, "reason": wire::reason_of(kind)
+            }));
+            let back = decode_error(&r, None, None);
+            assert_eq!(back.validation_kind(), Some(kind), "{message}");
+            assert_eq!(back.detail(), Some("bad"), "{message}");
+            assert_eq!(back.to_string(), message);
+        }
+        // a message that does not start with the prefix is kept whole
+        let r = with(json!({
+            "kind": "Validation", "message": "odd", "reason": "lines"
+        }));
+        assert!(matches!(decode_error(&r, None, None), CoreError::InvalidLines(m) if m == "odd"));
+    }
+
+    #[test]
+    fn an_answer_that_does_not_fit_the_body_is_still_read_by_kind_and_message() {
+        let with = |body: serde_json::Value| failed(&body.to_string());
+        // a field of the wrong type: kind and message still read
+        let r = with(json!({
+            "kind": "Conflict", "message": "m", "current_version": 4, "marked": "yes"
+        }));
+        assert!(matches!(
+            decode_error(&r, Some("a/b"), Some(9)),
+            CoreError::VersionConflict {
+                expected: Some(9),
+                current: 4,
+                ..
+            }
+        ));
+        let r = with(json!({
+            "kind": "NotFound", "message": "not found: a/b", "reason": 5
+        }));
+        assert!(matches!(decode_error(&r, None, None), CoreError::NotFound(p) if p == "a/b"));
+        // no kind: Unknown, the message kept as the cause
+        let e = decode_error(&with(json!({ "message": "only words" })), None, None);
+        assert!(matches!(e, CoreError::Storage(_)));
+        assert!(e.chain().to_string().contains("only words"));
+        // not an object at all, but JSON: nothing to read, still no panic
+        let e = decode_error(&failed("[1, 2]"), None, None);
+        assert!(matches!(e, CoreError::Storage(_)));
+    }
+
+    #[test]
+    fn the_rest_of_the_error_mapping() {
         // conflict: current_version kept; expected from the answer, even null
         let c = failed(
             &json!({"kind": "Conflict", "message": "m", "current_version": 4, "expected_version": null})

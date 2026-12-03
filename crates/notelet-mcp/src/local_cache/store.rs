@@ -17,7 +17,9 @@ use std::collections::BTreeMap;
 
 use notelet_core::domain::{DumpEntry, Field, Filter, FilterValue, Op};
 use notelet_core::memory::sql_like;
-use notelet_core::{Note, NoteMeta, NotePath, Page, PageOut, SearchHit};
+use notelet_core::{
+    Listing, Note, NoteMeta, NotePath, Page, PageOut, PrefixProbe, PrefixScan, SearchHit,
+};
 
 /// Notes by path; iteration is ordered by path.
 #[derive(Default)]
@@ -59,7 +61,38 @@ impl Store {
             .filter(move |n| page.cursor.as_deref().is_none_or(|c| n.path.as_str() > c))
     }
 
-    pub(super) fn list(&self, prefix: &str, filters: &[Filter], page: &Page) -> PageOut<NoteMeta> {
+    /// The listing of the port: the page and, for an empty page when a probe
+    /// is given, the hint. Only the facts are collected here (whether the
+    /// prefix has a note, filters ignored, and the paths under the probe's
+    /// scan prefix in path order, at most [`PrefixProbe::MAX_SCAN`]);
+    /// [`PrefixProbe::hint`] judges them, as for every adapter.
+    pub(super) fn list(
+        &self,
+        prefix: &str,
+        filters: &[Filter],
+        page: &Page,
+        probe: Option<&PrefixProbe>,
+    ) -> Listing {
+        let out = self.page(prefix, filters, page);
+        match probe {
+            Some(probe) if out.items.is_empty() => {
+                let none = Page {
+                    limit: 1,
+                    cursor: None,
+                };
+                let prefix_occupied = self.after(prefix, &none).next().is_some();
+                let paths = self
+                    .after(&probe.scan_prefix(), &none)
+                    .take(PrefixProbe::MAX_SCAN as usize)
+                    .map(|n| n.path.as_str().to_string())
+                    .collect();
+                Listing::empty(probe.hint(PrefixScan::new(prefix_occupied, paths)))
+            }
+            _ => Listing::of_page(out),
+        }
+    }
+
+    fn page(&self, prefix: &str, filters: &[Filter], page: &Page) -> PageOut<NoteMeta> {
         let rows: Vec<NoteMeta> = self
             .after(prefix, page)
             .filter(|n| filters.iter().all(|f| passes(n, f)))
@@ -254,9 +287,10 @@ mod tests {
         assert_eq!(store.paths().len(), bodies.len());
 
         let times: Vec<_> = mem
-            .list("", &[], &all)
+            .list("", &[], &all, None)
             .await
             .unwrap()
+            .page()
             .items
             .iter()
             .map(|m| m.updated_at)
@@ -282,11 +316,18 @@ mod tests {
                 let mut cursor: Option<String> = None;
                 loop {
                     let pg = page(limit, cursor.as_deref());
+                    let probe = PrefixProbe::for_listing(prefix, cursor.as_deref());
                     for f in &filters {
                         assert_eq!(
-                            store.list(prefix, f, &pg),
-                            mem.list(prefix, f, &pg).await.unwrap(),
+                            store.list(prefix, f, &pg, None),
+                            mem.list(prefix, f, &pg, None).await.unwrap(),
                             "list {prefix:?} {f:?} {limit} {cursor:?}"
+                        );
+                        // the hint too: empty pages here carry the same one
+                        assert_eq!(
+                            store.list(prefix, f, &pg, probe.as_ref()),
+                            mem.list(prefix, f, &pg, probe.as_ref()).await.unwrap(),
+                            "hint {prefix:?} {f:?} {limit} {cursor:?}"
                         );
                     }
                     for text in [
@@ -307,7 +348,11 @@ mod tests {
                         mem.dump(prefix, &dp).await.unwrap(),
                         "dump {prefix:?} {limit} {cursor:?}"
                     );
-                    cursor = store.list(prefix, &[], &pg).next_cursor;
+                    cursor = store
+                        .list(prefix, &[], &pg, None)
+                        .page()
+                        .next_cursor
+                        .clone();
                     if cursor.is_none() {
                         break;
                     }

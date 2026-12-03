@@ -29,8 +29,9 @@ use chrono::Utc;
 use tokio::sync::Mutex;
 
 use crate::domain::{
-    DumpEntry, Field, Filter, FilterValue, Note, NoteMeta, NotePath, NoteView, Op, Page, PageOut,
-    Revision, RevisionMeta, SearchHit, Space, SpaceId, SpaceName, Tail,
+    DumpEntry, Excerpt, Field, Filter, FilterValue, Listing, Note, NoteMeta, NotePath, NoteView,
+    Op, Page, PageOut, PrefixProbe, PrefixScan, Revision, RevisionMeta, SearchHit, Space, SpaceId,
+    SpaceName,
 };
 use crate::error::CoreError;
 use crate::port::{NoteRepo, OpenSpace, PutResult, Spaces};
@@ -320,8 +321,15 @@ impl NoteRepo for MemoryNoteRepo {
         Ok(self.state.lock().await.note(self.space, path).cloned())
     }
 
-    async fn get_view(&self, path: &NotePath, tail: &Tail) -> Result<Option<NoteView>, CoreError> {
-        Ok(self.get(path).await?.map(|note| NoteView::of(note, tail)))
+    async fn get_view(
+        &self,
+        path: &NotePath,
+        excerpt: &Excerpt,
+    ) -> Result<Option<NoteView>, CoreError> {
+        self.get(path)
+            .await?
+            .map(|note| NoteView::of(note, excerpt))
+            .transpose()
     }
 
     async fn put(
@@ -430,7 +438,8 @@ impl NoteRepo for MemoryNoteRepo {
         prefix: &str,
         filters: &[Filter],
         page: &Page,
-    ) -> Result<PageOut<NoteMeta>, CoreError> {
+        probe: Option<&PrefixProbe>,
+    ) -> Result<Listing, CoreError> {
         let g = self.state.lock().await;
         let rows: Vec<NoteMeta> = after_cursor(&g, self.space, prefix, page.cursor.as_deref())
             .filter(|n| filters.iter().all(|f| passes(n, f)))
@@ -443,9 +452,22 @@ impl NoteRepo for MemoryNoteRepo {
                 size: n.body.len() as i64,
             })
             .collect();
-        Ok(PageOut::from_overfetch(rows, page.limit, |m| {
-            m.path.as_str()
-        }))
+        let page = PageOut::from_overfetch(rows, page.limit, |m| m.path.as_str());
+        match probe {
+            Some(probe) if page.items.is_empty() => {
+                // The facts only: whether the prefix has a note (filters
+                // ignored) and the paths under the scan prefix, in path order.
+                let prefix_occupied = after_cursor(&g, self.space, prefix, None).next().is_some();
+                let paths = after_cursor(&g, self.space, &probe.scan_prefix(), None)
+                    .take(PrefixProbe::MAX_SCAN as usize)
+                    .map(|n| n.path.as_str().to_string())
+                    .collect();
+                Ok(Listing::empty(
+                    probe.hint(PrefixScan::new(prefix_occupied, paths)),
+                ))
+            }
+            _ => Ok(Listing::of_page(page)),
+        }
     }
 
     async fn search(
@@ -554,6 +576,11 @@ mod tests {
     #[tokio::test]
     async fn spaces_are_managed_by_name() {
         contract_tests::space_management(&MemorySpaces::default(), "mem").await;
+    }
+
+    #[tokio::test]
+    async fn listing_hint_matches_the_contract() {
+        contract_tests::listing_hint(&MemorySpaces::default(), "mem").await;
     }
 
     #[tokio::test]

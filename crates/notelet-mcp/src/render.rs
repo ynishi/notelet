@@ -43,6 +43,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
+use notelet_core::Lines;
 use pulldown_cmark::{html, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 
 /// The reference of a whole note: `notelet:<path>@v<version>`. It has no
@@ -68,7 +69,10 @@ pub fn markdown(body: &str) -> String {
 /// "<heading line>"`, as `<code class="ref">` (the page's CSS makes one
 /// click select it).
 ///
-/// Lines are 1-based lines of `body` as `note_get` returns it. A section
+/// Lines are 1-based lines of `body` as `note_get` returns it: the definition
+/// is [`notelet_core::Lines`], the same one `note_get`'s `first_line` /
+/// `last_line` use, so `#L<first>-L<last>` read there returns exactly the
+/// section. A section
 /// runs from its heading line to the line before the next heading of the
 /// same or a higher level, or to the last line of the body. `<heading
 /// line>` is the heading's source line as written (the text line of a
@@ -105,8 +109,9 @@ pub fn is_markdown_path(path: &str) -> bool {
 /// Render a non-Markdown body as an HTML fragment:
 /// `<pre class="code"><code class="language-<ext>"><span id="L1">…</span>\n<span id="L2">…</span></code></pre>`.
 ///
-/// Lines are `body.lines()`, numbered from 1 as in `note_get` and the
-/// `#L<a>-L<b>` references; each is HTML-escaped and wrapped in a span whose
+/// Lines are those of [`notelet_core::Lines`] (`Lines::text`: the same items
+/// as `body.lines()`, so a `\r` before a `\n` is not shown), numbered from 1
+/// as in `note_get` and the `#L<a>-L<b>` references; each is HTML-escaped and wrapped in a span whose
 /// `id` is `L<n>`, and the spans are joined with `\n`. `<ext>` is the
 /// lowercased extension of the last segment of `path`; the `class` is left
 /// out when there is no extension or it has a character other than ASCII
@@ -121,14 +126,17 @@ pub fn note_code(body: &str, path: &str) -> String {
     let class = ext
         .map(|e| format!(r#" class="language-{e}""#))
         .unwrap_or_default();
-    let lines: Vec<String> = body
-        .lines()
-        .enumerate()
-        .map(|(i, l)| format!(r#"<span id="L{}">{}</span>"#, i + 1, escape(l)))
+    let index = Lines::of(body);
+    let spans: Vec<String> = (1..=index.count())
+        .filter_map(|n| {
+            index
+                .text(n)
+                .map(|l| format!(r#"<span id="L{n}">{}</span>"#, escape(l)))
+        })
         .collect();
     format!(
         r#"<pre class="code"><code{class}>{}</code></pre>"#,
-        lines.join("\n")
+        spans.join("\n")
     )
 }
 
@@ -140,15 +148,6 @@ struct Heading {
     line: String,
     first: usize,
     last: usize,
-}
-
-/// 1-based line number of byte offset `at` in `body`.
-fn line_of(body: &str, at: usize) -> usize {
-    body.as_bytes()[..at]
-        .iter()
-        .filter(|b| **b == b'\n')
-        .count()
-        + 1
 }
 
 /// GitHub-style slug of heading text (before de-duplication).
@@ -173,14 +172,18 @@ fn slug(text: &str) -> String {
 /// Find the headings of `events` (with their byte ranges) and compute ids
 /// and line ranges.
 fn headings(body: &str, events: &[(Event<'_>, Range<usize>)]) -> Vec<Heading> {
-    let total_lines = body.lines().count().max(1);
+    // Line numbers are `Lines` of the core, the same definition `note_get`
+    // uses for `first_line` / `last_line`. A body with no lines has no
+    // heading, so there is nothing to number.
+    let lines = Lines::of(body);
+    let total_lines = lines.count() as usize;
     let mut found: Vec<Heading> = Vec::new();
     let mut used: HashSet<String> = HashSet::new();
     let mut text: Option<String> = None;
     for (ev, range) in events {
         match ev {
             Event::Start(Tag::Heading { level, .. }) => {
-                let first = line_of(body, range.start);
+                let first = lines.line_at(range.start) as usize;
                 let line = body[range.clone()]
                     .lines()
                     .next()
@@ -502,6 +505,54 @@ mod tests {
         let out = note_code("a\r\nb\r\n", "n/a.txt");
         assert_eq!(out.matches("<span").count(), 2, "{out}");
         assert!(!out.contains('\r'), "{out}");
+        // exactly what the view showed before `Lines`: `\r` dropped, one span a line
+        assert_eq!(
+            out,
+            r#"<pre class="code"><code class="language-txt"><span id="L1">a</span>
+<span id="L2">b</span></code></pre>"#
+        );
+        // a final line without a newline, and an empty line in the middle
+        assert_eq!(
+            note_code("a\n\nb", "x"),
+            "<pre class=\"code\"><code><span id=\"L1\">a</span>\n<span id=\"L2\"></span>\n<span id=\"L3\">b</span></code></pre>"
+        );
+    }
+
+    /// The reference a person is given for a section, read with
+    /// `first_line` / `last_line` as `note_get` does, starts at the
+    /// section's heading line and ends before the next section of its level:
+    /// the browser view and `note_get` count lines by the same definition.
+    #[test]
+    fn a_section_reference_read_as_a_line_range_is_that_section() {
+        use notelet_core::{Excerpt, LineRange, Note, NoteView};
+
+        let body = "# A\r\ntext\r\n## B\r\nb\r\n### C\r\nc\r\n## D\r\nd\r\n# E\r\ne";
+        let note = |body: &str| Note {
+            path: notelet_core::NotePath::parse("n/a.md").unwrap(),
+            body: body.into(),
+            version: 3,
+            updated_at: chrono::Utc::now(),
+            updated_by: "t".into(),
+        };
+        let refs = sections(body);
+        assert_eq!(refs.len(), 5);
+        let expected_first_lines = ["# A", "## B", "### C", "## D", "# E"];
+        for (r, heading) in refs.iter().zip(expected_first_lines) {
+            let range = r.split('#').nth(1).unwrap().split(' ').next().unwrap();
+            let (first, last) = range
+                .strip_prefix('L')
+                .unwrap()
+                .split_once("-L")
+                .map(|(a, b)| (a.parse::<u32>().unwrap(), b.parse::<u32>().unwrap()))
+                .unwrap();
+            let excerpt = Excerpt::Lines(LineRange::new(Some(first), Some(last)).unwrap());
+            let view = NoteView::of(note(body), &excerpt).unwrap();
+            assert!(view.body.starts_with(heading), "{r}: {:?}", view.body);
+            assert_eq!(view.body.lines().count() as u32, last - first + 1, "{r}");
+        }
+        // the whole-note reference reads the whole body
+        let last_section = refs.last().unwrap();
+        assert!(last_section.contains("L9-L10"), "{last_section}");
     }
 
     #[test]

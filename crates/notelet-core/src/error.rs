@@ -5,6 +5,19 @@
 //! stays apart from `NotFound` (see its doc), `SpaceExists` is a conflict,
 //! `InvalidSpaceName` is validation.
 //!
+//! **Which errors are validation, and of what kind.** The validation errors
+//! (`InvalidPath`, `InvalidFilter`, `InvalidTail`, `InvalidLines`,
+//! `InvalidLimit`, `InvalidSpaceName`) are classified by [`ValidationKind`].
+//! The pairing of a kind with its variant is written once, in the one
+//! `macro_rules!` list below the enum; the macro builds the enum, its `ALL`,
+//! [`CoreError::validation_kind`] (the answer to "is this validation, and which
+//! kind"), [`CoreError::validation`] (the way back) and
+//! [`CoreError::detail`]. The list also names every variant that is *not*
+//! validation, so the match behind `validation_kind` has no `_` arm: a variant
+//! added to [`CoreError`] and left out of the list does not compile. The core
+//! does not know how a transport spells a kind on its wire; that vocabulary
+//! belongs to the transport (`notelet-mcp`'s `wire` module).
+//!
 //! A variant with a cause (`Storage`) keeps it as `source()`. `Display`
 //! describes one layer only and never repeats the cause; [`CoreError::chain`]
 //! renders the error and every cause below it on one line, for a message or
@@ -64,6 +77,13 @@ pub enum CoreError {
     #[error("invalid tail: {0}")]
     InvalidTail(String),
 
+    /// A line-range read was refused: a line number of 0, `first_line` after
+    /// `last_line`, a range outside the note (the message says how many lines
+    /// the note has), or `first_line` / `last_line` combined with `tail_lines`
+    /// or `max_bytes`. The range is refused, never rounded.
+    #[error("invalid lines: {0}")]
+    InvalidLines(String),
+
     /// A page `limit` outside its range (`1..=1000`; `dump` `1..=100`;
     /// `history` `1..=50`). It is refused, not clamped.
     #[error("invalid limit: {0}")]
@@ -78,6 +98,81 @@ pub enum CoreError {
     /// reachable through `source()`; `Display` names only this layer.
     #[error("storage")]
     Storage(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
+}
+
+/// The one list that pairs a [`ValidationKind`] with the [`CoreError`] variant
+/// carrying its message, and names the variants that are not validation.
+/// Everything that depends on the pairing is built from it; nothing else
+/// writes the pairing out.
+macro_rules! validation_kinds {
+    (
+        validation { $($kind:ident => $variant:ident),+ $(,)? }
+        other { $($other:pat),+ $(,)? }
+    ) => {
+        /// The kind of a validation error: which input was refused. It is the
+        /// classification only; how a transport spells it is the transport's.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum ValidationKind {
+            $(
+                #[doc = concat!("Carried by `CoreError::", stringify!($variant), "`.")]
+                $kind,
+            )+
+        }
+
+        impl ValidationKind {
+            /// Every kind, in the order of the list that defines them.
+            pub const ALL: &'static [ValidationKind] = &[$(ValidationKind::$kind),+];
+        }
+
+        impl CoreError {
+            /// The kind when this is a validation error, `None` otherwise.
+            /// This is the one answer to "is this error validation".
+            pub fn validation_kind(&self) -> Option<ValidationKind> {
+                match self {
+                    $(CoreError::$variant(_) => Some(ValidationKind::$kind),)+
+                    $($other => None,)+
+                }
+            }
+
+            /// The validation error of `kind` with `detail` as its message.
+            /// The inverse of [`CoreError::validation_kind`] and
+            /// [`CoreError::detail`].
+            pub fn validation(kind: ValidationKind, detail: String) -> CoreError {
+                match kind {
+                    $(ValidationKind::$kind => CoreError::$variant(detail),)+
+                }
+            }
+
+            /// The message inside a validation error (without the
+            /// `invalid ...: ` prefix of `Display`), `None` for any other
+            /// variant.
+            pub fn detail(&self) -> Option<&str> {
+                match self {
+                    $(CoreError::$variant(d) => Some(d.as_str()),)+
+                    $($other => None,)+
+                }
+            }
+        }
+    };
+}
+
+validation_kinds! {
+    validation {
+        Path => InvalidPath,
+        Filter => InvalidFilter,
+        Tail => InvalidTail,
+        Lines => InvalidLines,
+        Limit => InvalidLimit,
+        SpaceName => InvalidSpaceName,
+    }
+    other {
+        CoreError::NotFound(_),
+        CoreError::VersionConflict { .. },
+        CoreError::SpaceNotFound(_),
+        CoreError::SpaceExists(_),
+        CoreError::Contended { .. },
+        CoreError::Storage(_),
+    }
 }
 
 impl CoreError {
@@ -160,6 +255,54 @@ mod tests {
     fn chain_without_source_is_display() {
         let e = CoreError::NotFound("x".into());
         assert_eq!(e.chain().to_string(), "not found: x");
+    }
+
+    #[test]
+    fn every_kind_round_trips_through_its_variant() {
+        assert_eq!(ValidationKind::ALL.len(), 6);
+        for &kind in ValidationKind::ALL {
+            let e = CoreError::validation(kind, "why".into());
+            assert_eq!(e.validation_kind(), Some(kind));
+            assert_eq!(e.detail(), Some("why"));
+            assert!(e.to_string().ends_with(": why"), "{e}");
+        }
+    }
+
+    #[test]
+    fn kinds_are_distinct_and_map_to_their_variants() {
+        assert!(matches!(
+            CoreError::validation(ValidationKind::Lines, "x".into()),
+            CoreError::InvalidLines(_)
+        ));
+        assert!(matches!(
+            CoreError::validation(ValidationKind::SpaceName, "x".into()),
+            CoreError::InvalidSpaceName(_)
+        ));
+        for (i, a) in ValidationKind::ALL.iter().enumerate() {
+            for b in &ValidationKind::ALL[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn other_variants_are_not_validation() {
+        let others = [
+            CoreError::NotFound("x".into()),
+            CoreError::VersionConflict {
+                path: "a".into(),
+                expected: None,
+                current: 1,
+            },
+            CoreError::SpaceNotFound("x".into()),
+            CoreError::SpaceExists("x".into()),
+            CoreError::Contended { path: "a".into() },
+            CoreError::Storage(Box::new(std::io::Error::other("e"))),
+        ];
+        for e in &others {
+            assert_eq!(e.validation_kind(), None, "{e}");
+            assert_eq!(e.detail(), None, "{e}");
+        }
     }
 
     #[test]

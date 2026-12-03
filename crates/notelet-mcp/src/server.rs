@@ -1,14 +1,23 @@
 //! [`NoteletMcp`]: the MCP server. The tools (listed in the generated
 //! `notelet://guides/tools`), the guide resources and two transports.
-//! Every tool is one [`NoteService`] call plus serialisation.
+//! Every tool is one [`NoteService`] call plus serialisation. `note_get`
+//! reads the whole note, its end (`tail_lines`, `max_bytes`) or a range of
+//! lines (`first_line`, `last_line`; refused, not rounded, when outside the
+//! note); `note_list` of an empty first page also answers `nearby` (the
+//! paths close to the prefix) when no filter hid notes under it.
 //! Writes (`note_put`, `note_append`, `note_delete`) answer a
 //! [`WriteOutcome`] (path, version, updated_at, size in bytes, sha256,
 //! changed) so the caller can verify the round trip without re-reading.
 //! Domain errors come back as a failed tool result carrying
 //! `{ "kind": ..., "message": ... }` (and `current_version` /
 //! `expected_version` on a conflict) so an agent can act on them without
-//! parsing prose. An `Internal` failure is logged at `error` with its cause
-//! chain and a domain error at `debug`.
+//! parsing prose. A `kind: "Validation"` answer also carries `reason` (which
+//! input was refused, named by [`crate::wire::reason_of`]) and `detail` (the
+//! message without its `invalid ...: ` prefix). The body is the
+//! [`crate::wire::ErrorBody`] DTO, which [`crate::remote`] reads back with
+//! the same type, and the `kind` names are [`crate::wire::ErrorKind`]. An
+//! `Internal` failure is logged at
+//! `error` with its cause chain and a domain error at `debug`.
 //!
 //! # The space and the actor of a call
 //!
@@ -111,8 +120,8 @@
 //! JSON. `note_get` with `to_file` writes the body to the file (overwriting
 //! it, except a file holding an unresolved conflict) and answers the note
 //! without `body`, plus its `sha256` and the `file`; it is refused with
-//! `tail_lines` or `max_bytes`, since a partial body written to a file would
-//! later replace the whole note. `note_put` takes exactly one of `body` and
+//! `tail_lines`, `max_bytes`, `first_line` or `last_line`, since a partial
+//! body written to a file would later replace the whole note. `note_put` takes exactly one of `body` and
 //! `from_file`; a file that is not UTF-8 or has a notelet header line is
 //! refused. The locking is unchanged: without `expected_version` a put
 //! only creates. With `on_conflict: "mark"` (only with `from_file`, only in
@@ -133,7 +142,10 @@
 use std::sync::Arc;
 
 use notelet_core::service::{FilterInput, History};
-use notelet_core::{CoreError, NoteService, Space, SpaceId, SpaceName, WriteOutcome};
+use notelet_core::{
+    CoreError, ListHint, Listing, NoteMeta, NoteService, PrefixHint, ReadRequest, Space, SpaceId,
+    SpaceName, WriteOutcome,
+};
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
@@ -151,6 +163,7 @@ use crate::auth::{Access, Binding, Bound};
 use crate::config::Config;
 use crate::files::{self, FileError, FileRoot};
 use crate::resources;
+use crate::wire::{ErrorBody, ErrorKind};
 
 /// The parameters that exist only in local mode. They are removed from the
 /// tool schemas of every other mode.
@@ -163,7 +176,7 @@ pub(crate) const LOCAL_ONLY_TOOL: &str = "note_restore";
 const LOCAL_NOTES: &[(&str, &str)] = &[
     (
         "note_get",
-        "Local mode: to_file (a path relative to the file root, parent directories are created) writes the body to that file (overwriting it, unless it holds an unresolved conflict) and leaves body out of the answer, which still has version, size and sha256 (of the file); use it for a body too large to pass through your context. to_file is refused together with tail_lines or max_bytes, because a partial body in a file would later replace the whole note.",
+        "Local mode: to_file (a path relative to the file root, parent directories are created) writes the body to that file (overwriting it, unless it holds an unresolved conflict) and leaves body out of the answer, which still has version, size and sha256 (of the file); use it for a body too large to pass through your context. to_file is refused together with tail_lines, max_bytes, first_line or last_line, because a partial body in a file would later replace the whole note.",
     ),
     (
         "note_put",
@@ -227,6 +240,12 @@ pub struct GetParams {
     /// Return at most this many bytes of the end (at least 1), starting on a line when possible.
     #[schemars(range(min = 1))]
     pub max_bytes: Option<u32>,
+    /// Return only the lines from this one on (1-based, at least 1), the same line numbers as a `#L<first>-L<last>` reference. Without `last_line`, to the end of the note.
+    #[schemars(range(min = 1))]
+    pub first_line: Option<u32>,
+    /// Return only the lines up to this one, inclusive (1-based, at least 1). Without `first_line`, from line 1.
+    #[schemars(range(min = 1))]
+    pub last_line: Option<u32>,
     /// Local mode only. Write the body to this file (relative to the file
     /// root) instead of returning it.
     pub to_file: Option<String>,
@@ -437,6 +456,34 @@ fn ok_json<S: serde::Serialize>(value: &S) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::json(value)?]))
 }
 
+/// What `note_list` answers: `{ items, next_cursor }` as before, plus
+/// `nearby` only when the listing was empty and looked at its neighbours
+/// ([`PrefixHint::Nearby`], even when the list is empty: "looked, nothing is
+/// near"). `NotLooked` and `PrefixHasNotes` add nothing: a filter that removed
+/// every note under the prefix is not a mistyped prefix. This DTO is where the
+/// hint becomes wire; the domain types carry no serde.
+#[derive(Debug, Serialize)]
+struct ListAnswer<'a> {
+    items: &'a [NoteMeta],
+    next_cursor: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nearby: Option<&'a [String]>,
+}
+
+impl<'a> ListAnswer<'a> {
+    fn of(listing: &'a Listing) -> Self {
+        let page = listing.page();
+        Self {
+            items: &page.items,
+            next_cursor: page.next_cursor.as_deref(),
+            nearby: match listing.hint() {
+                PrefixHint::Nearby(v) => Some(v.as_slice()),
+                PrefixHint::NotLooked | PrefixHint::PrefixHasNotes => None,
+            },
+        }
+    }
+}
+
 fn write_json(r: Result<WriteOutcome, CoreError>) -> Result<CallToolResult, McpError> {
     match r {
         Ok(w) => ok_json(&w),
@@ -444,24 +491,16 @@ fn write_json(r: Result<WriteOutcome, CoreError>) -> Result<CallToolResult, McpE
     }
 }
 
-/// A failed tool result with a machine-readable body: `kind`, `message` and
-/// whatever `extra` adds.
-fn error_result(
-    kind: &str,
-    message: String,
-    extra: serde_json::Map<String, serde_json::Value>,
-) -> CallToolResult {
-    let mut body = serde_json::json!({ "kind": kind, "message": message });
-    if let Some(obj) = body.as_object_mut() {
-        obj.extend(extra);
-    }
-    CallToolResult::error(vec![ContentBlock::text(body.to_string())])
+/// A failed tool result: the [`ErrorBody`] as its one text block.
+fn error_result(body: &ErrorBody) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(body.to_text())])
 }
 
 /// A refused or failed file operation as a failed tool result.
 fn file_error(err: &FileError) -> CallToolResult {
-    tracing::debug!(kind = err.kind(), error = %err, "tool rejected");
-    error_result(err.kind(), err.message().to_string(), Default::default())
+    let kind = err.kind();
+    tracing::debug!(kind = kind.as_str(), error = %err, "tool rejected");
+    error_result(&ErrorBody::new(kind, err.message().to_string()))
 }
 
 /// A request that breaks a rule of the tool itself.
@@ -469,52 +508,47 @@ fn refuse(message: impl Into<String>) -> CallToolResult {
     file_error(&FileError::Refused(message.into()))
 }
 
-/// The `current_version` / `expected_version` fields of a conflict.
-fn conflict_fields(
-    expected: Option<i64>,
-    current: i64,
-) -> serde_json::Map<String, serde_json::Value> {
-    let mut m = serde_json::Map::new();
-    m.insert("current_version".into(), serde_json::Value::from(current));
-    m.insert("expected_version".into(), serde_json::json!(expected));
-    m
-}
-
 /// A domain error as a failed tool result with a machine-readable body. A
 /// conflict also carries `current_version` and `expected_version` (`null`
-/// when the caller passed none, i.e. tried to create).
+/// when the caller passed none, i.e. tried to create); a validation error
+/// carries `reason` (which input was refused, named by [`crate::wire`]) and
+/// `detail` (its message without the `invalid ...: ` prefix).
 ///
-/// This is the one place a [`CoreError`] becomes a `kind`. The space errors
-/// keep their own meaning: `SpaceNotFound` is a kind of its own and not
-/// `NotFound` (an agent that read "not found" for a note would create it
-/// again, and a write into a space that is gone fails the same way every
-/// time), `SpaceExists` is a `Conflict` on the name, `InvalidSpaceName` is
-/// `Validation`.
+/// This is the one place a [`CoreError`] becomes a `kind`. Whether it is
+/// `Validation` is the core's answer ([`CoreError::validation_kind`]); the
+/// rest is decided here. The space errors keep their own meaning:
+/// `SpaceNotFound` is a kind of its own and not `NotFound` (an agent that read
+/// "not found" for a note would create it again, and a write into a space that
+/// is gone fails the same way every time), `SpaceExists` is a `Conflict` on
+/// the name, `InvalidSpaceName` is `Validation`.
 fn core_error(err: CoreError) -> CallToolResult {
-    let kind = match &err {
-        CoreError::NotFound(_) => "NotFound",
-        CoreError::SpaceNotFound(_) => "SpaceNotFound",
-        CoreError::InvalidPath(_)
-        | CoreError::InvalidFilter(_)
-        | CoreError::InvalidTail(_)
-        | CoreError::InvalidLimit(_)
-        | CoreError::InvalidSpaceName(_) => "Validation",
-        CoreError::VersionConflict { .. } | CoreError::SpaceExists(_) => "Conflict",
-        CoreError::Contended { .. } | CoreError::Storage(_) => "Internal",
-        _ => "Internal",
-    };
-    if kind == "Internal" {
-        tracing::error!(kind, error = %err.chain(), "tool failed");
+    let validation = err.validation_kind();
+    let kind = if validation.is_some() {
+        ErrorKind::Validation
     } else {
-        tracing::debug!(kind, error = %err, "tool rejected");
-    }
-    let extra = match &err {
-        CoreError::VersionConflict {
-            expected, current, ..
-        } => conflict_fields(*expected, *current),
-        _ => Default::default(),
+        match &err {
+            CoreError::NotFound(_) => ErrorKind::NotFound,
+            CoreError::SpaceNotFound(_) => ErrorKind::SpaceNotFound,
+            CoreError::VersionConflict { .. } | CoreError::SpaceExists(_) => ErrorKind::Conflict,
+            _ => ErrorKind::Internal,
+        }
     };
-    error_result(kind, err.chain().to_string(), extra)
+    if kind == ErrorKind::Internal {
+        tracing::error!(kind = kind.as_str(), error = %err.chain(), "tool failed");
+    } else {
+        tracing::debug!(kind = kind.as_str(), error = %err, "tool rejected");
+    }
+    let mut body = ErrorBody::new(kind, err.chain().to_string());
+    if let (Some(validation), Some(detail)) = (validation, err.detail()) {
+        body = body.validation(validation, detail);
+    }
+    if let CoreError::VersionConflict {
+        expected, current, ..
+    } = &err
+    {
+        body = body.conflict(*expected, *current);
+    }
+    error_result(&body)
 }
 
 fn filters(input: Option<Vec<FilterParam>>) -> Vec<FilterInput> {
@@ -677,7 +711,7 @@ impl NoteletMcp {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "Read one note: path, body (Markdown), version, updated_at, updated_by, size, truncated. Optional tail_lines (>= 1) returns only the last N lines and max_bytes (>= 1) caps the bytes returned, cut on a line start where possible; use them to read the end of a long journal. size is the whole body in bytes (as note_list reports it) and truncated=true means body is only the end of the note. Keep the version if you intend to note_put, but NEVER note_put a body returned with truncated=true: it would replace the whole note with the fragment (to add to a journal use note_append)."
+        description = "Read one note: path, body (Markdown), version, updated_at, updated_by, size, truncated. Optional tail_lines (>= 1) returns only the last N lines and max_bytes (>= 1) caps the bytes returned, cut on a line start where possible; use them to read the end of a long journal. Optional first_line and last_line (1-based, inclusive, either may be left out) return only those lines, numbered as in a browser-view reference #L<first>-L<last>; a range outside the note, a 0, first_line after last_line, or a combination with tail_lines or max_bytes is refused (kind=Validation, reason=lines) and the message says how many lines the note has. size is the whole body in bytes (as note_list reports it) and truncated=true means body is only a part of the note (the end, or the lines you asked for). Keep the version if you intend to note_put, but NEVER note_put a body returned with truncated=true: it would replace the whole note with the fragment (to add to a journal use note_append)."
     )]
     #[tracing::instrument(level = "debug", skip_all, fields(tool = "note_get", path = %p.path, actor = tracing::field::Empty))]
     async fn note_get(
@@ -687,8 +721,14 @@ impl NoteletMcp {
     ) -> Result<CallToolResult, McpError> {
         let bound = self.bound(&ext)?;
         let svc = bound.notes();
+        let req = ReadRequest {
+            tail_lines: p.tail_lines,
+            max_bytes: p.max_bytes,
+            first_line: p.first_line,
+            last_line: p.last_line,
+        };
         let Some(file) = p.to_file.as_deref() else {
-            return match svc.read(&p.path, p.tail_lines, p.max_bytes).await {
+            return match svc.read(&p.path, &req).await {
                 Ok(n) => ok_json(&n),
                 Err(e) => Ok(core_error(e)),
             };
@@ -696,10 +736,11 @@ impl NoteletMcp {
         let Some(root) = self.files.as_deref() else {
             return Ok(not_local("to_file"));
         };
-        if p.tail_lines.is_some() || p.max_bytes.is_some() {
+        if req != ReadRequest::default() {
             return Ok(refuse(
-                "to_file cannot be combined with tail_lines or max_bytes: a partial body \
-                 written to a file would later replace the whole note through note_put",
+                "to_file cannot be combined with tail_lines, max_bytes, first_line or \
+                 last_line: a partial body written to a file would later replace the whole \
+                 note through note_put",
             ));
         }
         if let Err(e) = root.resolve(file) {
@@ -869,7 +910,7 @@ impl NoteletMcp {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "List notes (path, version, updated_at, updated_by, size in bytes (UTF-8); no body) under a prefix, filtered by ANDed predicates {field, op, value}. Fields: path, updated_at, updated_by. Ops: eq ne like ilike gt lt gte lte. Ordered by path; pass next_cursor as cursor to page (exclusive: the page starts strictly after that path). Default 100, max 1000; a limit outside 1..=1000 is refused (kind=Validation), not clamped. See notelet://guides/filters."
+        description = "List notes (path, version, updated_at, updated_by, size in bytes (UTF-8); no body) under a prefix, filtered by ANDed predicates {field, op, value}. Fields: path, updated_at, updated_by. Ops: eq ne like ilike gt lt gte lte. Ordered by path; pass next_cursor as cursor to page (exclusive: the page starts strictly after that path). Default 100, max 1000; a limit outside 1..=1000 is refused (kind=Validation), not clamped. When the first page is empty, nearby (only then, and only when no filter hid notes under the prefix) lists up to 5 existing paths or directories close to the prefix, e.g. foo-proto/ for foo/; nearby=[] means none is close; an empty list without nearby is not a statement that nothing exists. See notelet://guides/filters."
     )]
     #[tracing::instrument(level = "debug", skip_all, fields(tool = "note_list", prefix = ?p.prefix, actor = tracing::field::Empty))]
     async fn note_list(
@@ -880,10 +921,16 @@ impl NoteletMcp {
         let bound = self.bound(&ext)?;
         match bound
             .notes()
-            .list(p.prefix.as_deref(), &filters(p.filters), p.limit, p.cursor)
+            .list(
+                p.prefix.as_deref(),
+                &filters(p.filters),
+                p.limit,
+                p.cursor,
+                ListHint::Want,
+            )
             .await
         {
-            Ok(page) => ok_json(&page),
+            Ok(listing) => ok_json(&ListAnswer::of(&listing)),
             Err(e) => Ok(core_error(e)),
         }
     }
@@ -973,14 +1020,14 @@ impl NoteletMcp {
             current,
         };
         let unmarked = |current: i64, why: &str| {
-            let mut extra = conflict_fields(expected, current);
-            extra.insert("marked".into(), false.into());
-            extra.insert("file".into(), file.into());
             tracing::debug!(why, "conflict not marked");
             error_result(
-                "Conflict",
-                format!("{}; not marked: {why}", conflict.chain()),
-                extra,
+                &ErrorBody::new(
+                    ErrorKind::Conflict,
+                    format!("{}; not marked: {why}", conflict.chain()),
+                )
+                .conflict(expected, current)
+                .mark(false, file, None),
             )
         };
         let theirs = match svc.get(path).await {
@@ -994,23 +1041,18 @@ impl NoteletMcp {
         let theirs_version = theirs.version;
         match files::mark(root, file, ours, base, (theirs_version, theirs.body)) {
             Err(why) => unmarked(theirs_version, &why),
-            Ok(base_version) => {
-                let mut extra = conflict_fields(expected, theirs_version);
-                extra.insert("marked".into(), true.into());
-                extra.insert("file".into(), file.into());
-                if let Some(v) = base_version {
-                    extra.insert("base_version".into(), v.into());
-                }
-                error_result(
-                    "Conflict",
+            Ok(base_version) => error_result(
+                &ErrorBody::new(
+                    ErrorKind::Conflict,
                     format!(
                         "{}; {file:?} now holds ours, {}theirs (v{theirs_version}): resolve it (edit it, or note_restore it to a side; restoring ours overwrites theirs) and put again with expected_version={theirs_version}",
                         conflict.chain(),
                         if base_version.is_some() { "base, " } else { "" },
                     ),
-                    extra,
                 )
-            }
+                .conflict(expected, theirs_version)
+                .mark(true, file, base_version),
+            ),
         }
     }
 
@@ -1189,6 +1231,7 @@ pub(crate) fn build_router(access: &Access, cfg: &Config) -> axum::Router {
 mod tests {
     use super::*;
     use crate::auth::testing;
+    use serde_json::json;
 
     /// A server fixed to one space `alpha`, writing as `test`, and the
     /// service of that space (to look at what the server stored).
@@ -1680,6 +1723,8 @@ mod tests {
                     path: "n/d.md".into(),
                     tail_lines: None,
                     max_bytes: None,
+                    first_line: None,
+                    last_line: None,
                     to_file: None,
                 }),
                 Extensions::default(),
@@ -1718,12 +1763,179 @@ mod tests {
                 path: path.into(),
                 tail_lines,
                 max_bytes,
+                first_line: None,
+                last_line: None,
                 to_file: None,
             }),
             Extensions::default(),
         )
         .await
         .unwrap()
+    }
+
+    /// `note_get` of a line range.
+    async fn read_lines(
+        s: &NoteletMcp,
+        path: &str,
+        first_line: Option<u32>,
+        last_line: Option<u32>,
+    ) -> CallToolResult {
+        s.note_get(
+            Parameters(GetParams {
+                path: path.into(),
+                tail_lines: None,
+                max_bytes: None,
+                first_line,
+                last_line,
+                to_file: None,
+            }),
+            Extensions::default(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The JSON of a failed tool result.
+    fn error_json(r: &CallToolResult) -> serde_json::Value {
+        assert_eq!(r.is_error, Some(true), "{}", text_of(r));
+        serde_json::from_str(&text_of(r)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn get_lines_through_the_tool() {
+        let s = server();
+        put_note(&s, "n/j.md", "l1\nl2\nl3\n", None).await.unwrap();
+
+        let mid = json_of(&read_lines(&s, "n/j.md", Some(2), Some(2)).await);
+        assert_eq!(mid["body"], "l2\n");
+        assert_eq!(mid["size"], 9);
+        assert_eq!(mid["truncated"], true);
+        assert_eq!(mid["version"], 1);
+
+        let from = json_of(&read_lines(&s, "n/j.md", Some(2), None).await);
+        assert_eq!(from["body"], "l2\nl3\n");
+        let upto = json_of(&read_lines(&s, "n/j.md", None, Some(2)).await);
+        assert_eq!(upto["body"], "l1\nl2\n");
+        let all = json_of(&read_lines(&s, "n/j.md", Some(1), Some(3)).await);
+        assert_eq!(all["body"], "l1\nl2\nl3\n");
+        assert_eq!(all["truncated"], false);
+    }
+
+    #[tokio::test]
+    async fn get_lines_outside_the_note_or_combined_is_refused_with_a_reason() {
+        let s = server();
+        put_note(&s, "n/j.md", "l1\nl2\nl3\n", None).await.unwrap();
+        let outside = error_json(&read_lines(&s, "n/j.md", Some(100), Some(200)).await);
+        assert_eq!(outside["kind"], "Validation");
+        assert_eq!(outside["reason"], "lines");
+        assert_eq!(
+            outside["detail"],
+            "lines 100-200 are outside the note: it has 3 lines"
+        );
+        assert_eq!(
+            outside["message"],
+            "invalid lines: lines 100-200 are outside the note: it has 3 lines"
+        );
+        for (f, l) in [(Some(0), None), (Some(3), Some(2)), (None, Some(0))] {
+            let b = error_json(&read_lines(&s, "n/j.md", f, l).await);
+            assert_eq!(
+                (b["kind"].as_str(), b["reason"].as_str()),
+                (Some("Validation"), Some("lines"))
+            );
+        }
+        let mixed = s
+            .note_get(
+                Parameters(GetParams {
+                    path: "n/j.md".into(),
+                    tail_lines: Some(1),
+                    max_bytes: None,
+                    first_line: Some(1),
+                    last_line: None,
+                    to_file: None,
+                }),
+                Extensions::default(),
+            )
+            .await
+            .unwrap();
+        let b = error_json(&mixed);
+        assert_eq!(b["reason"], "lines");
+    }
+
+    #[tokio::test]
+    async fn validation_bodies_name_their_reason() {
+        let s = server();
+        put_note(&s, "n/j.md", "x\n", None).await.unwrap();
+        let tail = error_json(&read(&s, "n/j.md", Some(0), None).await);
+        assert_eq!(tail["reason"], "tail");
+        assert_eq!(tail["detail"], "tail_lines must be at least 1");
+        let path = error_json(&read(&s, "../x", None, None).await);
+        assert_eq!(path["reason"], "path");
+        // a not-found or conflict carries no reason
+        let missing = error_json(&read(&s, "n/none.md", None, None).await);
+        assert_eq!(missing["kind"], "NotFound");
+        assert!(missing.get("reason").is_none() && missing.get("detail").is_none());
+        let conflict = error_json(&put_note(&s, "n/j.md", "y", None).await.unwrap());
+        assert_eq!(conflict["kind"], "Conflict");
+        assert_eq!(conflict["expected_version"], serde_json::Value::Null);
+        assert!(conflict.get("expected_version").is_some());
+        assert!(conflict.get("reason").is_none());
+    }
+
+    /// `note_list` of `prefix`.
+    async fn list_of(
+        s: &NoteletMcp,
+        prefix: &str,
+        filters: Option<Vec<FilterParam>>,
+    ) -> serde_json::Value {
+        json_of(
+            &s.note_list(
+                Parameters(ListParams {
+                    prefix: Some(prefix.into()),
+                    filters,
+                    ..Default::default()
+                }),
+                Extensions::default(),
+            )
+            .await
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_empty_list_names_what_is_nearby() {
+        let s = server();
+        put_note(&s, "projects/foo-proto/a.md", "x", None)
+            .await
+            .unwrap();
+
+        // not empty: the old shape, no nearby
+        let hit = list_of(&s, "projects/", None).await;
+        assert_eq!(hit["items"].as_array().unwrap().len(), 1);
+        assert!(hit.get("nearby").is_none());
+
+        // empty, something near
+        let near = list_of(&s, "projects/foo/", None).await;
+        assert_eq!(near["items"], json!([]));
+        assert_eq!(near["next_cursor"], serde_json::Value::Null);
+        assert_eq!(near["nearby"], json!(["projects/foo-proto/"]));
+
+        // empty, nothing near: nearby is there and empty
+        let none = list_of(&s, "lists/x", None).await;
+        assert_eq!(none["nearby"], json!([]));
+
+        // the filter hid every note under the prefix: no nearby
+        let filtered = list_of(
+            &s,
+            "projects/foo-proto/",
+            Some(vec![FilterParam {
+                field: FilterField::UpdatedBy,
+                op: FilterOp::Eq,
+                value: "nobody".into(),
+            }]),
+        )
+        .await;
+        assert_eq!(filtered["items"], json!([]));
+        assert!(filtered.get("nearby").is_none());
     }
 
     #[tokio::test]
@@ -2216,7 +2428,10 @@ mod boundary_tests {
     }
 
     async fn updated_by(svc: &NoteService, path: &str) -> String {
-        svc.read(path, None, None).await.unwrap().updated_by
+        svc.read(path, &ReadRequest::default())
+            .await
+            .unwrap()
+            .updated_by
     }
 
     #[tokio::test]
@@ -2397,7 +2612,7 @@ mod boundary_tests {
         )
         .await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
-        assert!(svc.read("n/x.md", None, None).await.is_err());
+        assert!(svc.read("n/x.md", &ReadRequest::default()).await.is_err());
     }
 
     #[tokio::test]
@@ -2697,6 +2912,8 @@ mod boundary_tests {
                         path: "n/a.md".into(),
                         tail_lines: None,
                         max_bytes: None,
+                        first_line: None,
+                        last_line: None,
                         to_file: None,
                     }),
                     make(),

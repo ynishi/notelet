@@ -62,17 +62,36 @@ async fn round_trip_against_postgres() {
     assert_eq!(svc.get(&p("j.md")).await.unwrap().body, "first\nsecond\n");
 
     // a tail read cuts the end and reports the whole size
-    let t = svc.read(&p("j.md"), Some(1), None).await.unwrap();
+    let tail = notelet_core::ReadRequest {
+        tail_lines: Some(1),
+        ..Default::default()
+    };
+    let t = svc.read(&p("j.md"), &tail).await.unwrap();
     assert_eq!(t.body, "second\n");
     assert!(t.truncated);
     assert_eq!(t.size, 13);
-    let w = svc.read(&p("j.md"), None, None).await.unwrap();
+    let w = svc
+        .read(&p("j.md"), &notelet_core::ReadRequest::default())
+        .await
+        .unwrap();
     assert_eq!(w.body, "first\nsecond\n");
     assert!(!w.truncated);
+    // a line range cuts the same body by lines
+    let second = notelet_core::ReadRequest {
+        first_line: Some(2),
+        last_line: Some(2),
+        ..Default::default()
+    };
+    let r = svc.read(&p("j.md"), &second).await.unwrap();
+    assert_eq!(r.body, "second\n");
+    assert!(r.truncated);
 
     // list with prefix + filter, search, dump
-    let l = svc.list(Some(&prefix), &[], None, None).await.unwrap();
-    assert_eq!(l.items.len(), 2);
+    let l = svc
+        .list(Some(&prefix), &[], None, None, notelet_core::ListHint::Skip)
+        .await
+        .unwrap();
+    assert_eq!(l.page().items.len(), 2);
     let s = svc
         .search("SECOND", Some(&prefix), None, None)
         .await

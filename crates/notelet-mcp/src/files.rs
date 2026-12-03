@@ -141,11 +141,13 @@ pub enum FileError {
 }
 
 impl FileError {
-    /// The `kind` of the tool error.
-    pub fn kind(&self) -> &'static str {
+    /// The `kind` of the tool error. `File` is only ever written: the remote
+    /// adapter reads it back as a plain failure carrying the message.
+    pub(crate) fn kind(&self) -> crate::wire::ErrorKind {
+        use crate::wire::ErrorKind;
         match self {
-            Self::Refused(_) => "Validation",
-            Self::Io(_) => "File",
+            Self::Refused(_) => ErrorKind::Validation,
+            Self::Io(_) => ErrorKind::File,
         }
     }
 

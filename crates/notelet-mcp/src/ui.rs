@@ -156,7 +156,7 @@ use axum::{
     Router,
 };
 use notelet_core::domain::validate_prefix;
-use notelet_core::{CoreError, NoteService, Space, SpaceName};
+use notelet_core::{CoreError, ListHint, NoteService, Space, SpaceName};
 use serde::Deserialize;
 
 use crate::auth::{basic_token, digest, Access, Binding, Bound, Resolver, TokenDigest};
@@ -810,12 +810,15 @@ async fn tree(
     Query(q): Query<TreeQuery>,
 ) -> Response {
     let cursor = q.cursor.filter(|c| !c.is_empty());
+    // The tree has its own "Below" listing and wants no hint: Skip builds no
+    // probe, so a local store runs no lookup. Over a remote store the remote
+    // may still look; its answer is ignored.
     let listing = match scope
         .notes
-        .list(Some(&prefix), &[], Some(PAGE), cursor)
+        .list(Some(&prefix), &[], Some(PAGE), cursor, ListHint::Skip)
         .await
     {
-        Ok(p) => p,
+        Ok(l) => l.into_parts().0,
         Err(e) => return error_page(&scope, e),
     };
     let scan = match children(&scope.notes, &prefix).await {
@@ -1006,7 +1009,11 @@ async fn children(svc: &NoteService, prefix: &str) -> Result<Children, CoreError
     };
     let mut cursor = None;
     for _ in 0..SCAN_PAGES {
-        let page = svc.list(Some(prefix), &[], Some(1000), cursor).await?;
+        let page = svc
+            .list(Some(prefix), &[], Some(1000), cursor, ListHint::Skip)
+            .await?
+            .into_parts()
+            .0;
         for m in &page.items {
             let rest = &m.path.as_str()[prefix.len()..];
             match rest.find('/') {
@@ -1053,7 +1060,11 @@ async fn path_matches(
     let mut contains = BTreeSet::new();
     let mut cursor = None;
     for _ in 0..SCAN_PAGES {
-        let page = svc.list(Some(prefix), &[], Some(1000), cursor).await?;
+        let page = svc
+            .list(Some(prefix), &[], Some(1000), cursor, ListHint::Skip)
+            .await?
+            .into_parts()
+            .0;
         for m in &page.items {
             let rest = m
                 .path

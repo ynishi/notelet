@@ -20,23 +20,68 @@
 //! Space       a named, closed set of notes: a surrogate id that never changes, and a name
 //!             ([a-z0-9][a-z0-9-]{0,31}) that is unique and can be changed
 //! Note        (space, path) -> body (Markdown), version, updated_at, updated_by
-//! Tail        a read may return only the end of a body: tail_lines (>= 1) selects the last
-//!             lines, max_bytes (>= 1) caps the bytes; the view carries the whole body's
-//!             size and truncated, and a truncated body must never be written back with `put`
+//! Excerpt     a read may return only a part of a body: the Tail (tail_lines >= 1 selects the
+//!             last lines, max_bytes >= 1 caps the bytes) or Lines (first_line / last_line,
+//!             1-based, inclusive, either may be left out); the view carries the whole
+//!             body's size and truncated, and a truncated body must never be written back
+//!             with `put`
 //! Revision    the body a `put` replaced or a `delete` removed, keyed by (space, path, version)
 //! Filter      field (path | updated_at | updated_by) × op (eq ne like ilike gt lt gte lte) × value
 //! Page        limit (1..=1000; dump 1..=100; history 1..=50; out of range is refused, not clamped)
 //!             + exclusive keyset cursor (the last path of the previous page)
+//! Listing     a Page of note metadata, and when it is empty and a prefix was given, a
+//!             PrefixHint: what is known about that prefix (see below)
 //! ```
 //!
-//! A tail read ([`domain::Tail`], [`domain::NoteView`]) returns the end of the
-//! body, cut on a line boundary where it can (a single line longer than
-//! `max_bytes` is cut on a char boundary instead; if `max_bytes` is smaller
-//! than the UTF-8 width of the last character the result is empty and
-//! `truncated`). `size` is always the whole body in bytes, the number
-//! `note_list` reports, and `truncated` says the body
-//! is partial. The cut is the pure function [`domain::tail_start`], shared by
-//! both adapters.
+//! **A line** is defined once, by [`domain::Lines`]: the body is split on
+//! `\n`, one trailing `\n` does not start a line (the count of
+//! [`str::lines`]), a `\r` stays in its line, an empty body has no lines.
+//! [`domain::tail_start`], [`domain::excerpt_span`] and the browser view of
+//! `notelet-mcp` (`#L<a>-L<b>` references, the code view's line numbers) all
+//! ask it, so a reference a person was given selects the same lines when it is
+//! read with `first_line` / `last_line`.
+//!
+//! **An excerpt** ([`domain::Excerpt`], built from a [`domain::ReadRequest`]
+//! by [`domain::Excerpt::parse`], which alone judges the combination of
+//! arguments) is applied by [`domain::NoteView::of`], the only place that cuts
+//! a body, through the pure function [`domain::excerpt_span`]. A tail read
+//! ([`domain::Tail`]) returns the end of the body, cut on a line boundary where
+//! it can (a single line longer than `max_bytes` is cut on a char boundary
+//! instead; if `max_bytes` is smaller than the UTF-8 width of the last
+//! character the result is empty and `truncated`); [`domain::tail_start`] is
+//! its cut. A line range ([`domain::LineRange`]) returns the lines `first..=last`
+//! (a missing `first` is 1, a missing `last` is the last line), with the `\n`
+//! that ends the last of them. A range is refused, not rounded: line 0,
+//! `first_line` after `last_line`, a `first_line` or `last_line` past the
+//! last line (the message says how many lines the note has; a note with no
+//! lines has no range), and the line arguments combined with `tail_lines` or
+//! `max_bytes`, are all [`CoreError::InvalidLines`]. So a successful answer is
+//! always exactly the lines that were asked for. `size` is always the whole
+//! body in bytes, the number `note_list` reports, and `truncated` says the
+//! body returned is not the whole body (for a range, `[1, line count]` is the
+//! whole body and not truncated).
+//!
+//! **A listing that comes back empty** says what it knows about its prefix,
+//! so that an agent does not read "nothing" as "there is nothing like that".
+//! The whole judgment is [`domain::PrefixProbe`]: whether to look at all
+//! ([`domain::PrefixProbe::for_listing`]: not on a later page, not for an empty
+//! prefix), how a prefix reads (`projects/foo/` is a directory `foo` under
+//! `projects/`; there is still no directory object, only a reading of the
+//! string), which paths are candidates (those starting with the parent and
+//! the first three characters of the name, which a path index answers), what
+//! counts as near (the first segment under the parent, ranked by the leading
+//! characters it shares with the name, then by text, at most
+//! [`domain::PrefixProbe::MAX_NEARBY`]), and whether the prefix has notes
+//! after all that the filters removed. An adapter only collects the facts, a
+//! [`domain::PrefixScan`] (at most [`domain::PrefixProbe::MAX_SCAN`] paths),
+//! and the answer is a [`domain::PrefixHint`]: `NotLooked`, `PrefixHasNotes`
+//! or `Nearby(paths)` (possibly empty: looked, nothing is near). A typo within
+//! the first three characters is not found; a directory a little longer or
+//! shorter than asked for (`foo-proto` for `foo`) is. The hint is
+//! part of the [`port::NoteRepo::list`] contract, so [`service::NoteService`]
+//! still makes one repository call; a caller that does not want it passes
+//! [`domain::ListHint::Skip`], which makes a local adapter run no lookup (over
+//! a remote store the remote may still look, and the answer is ignored).
 //!
 //! Paths are slash-separated segments of `[A-Za-z0-9._-]`; the tree is only
 //! a naming convention (`projects/<repo>/journal.md`, `tasks/<task>/...`,
@@ -113,12 +158,16 @@
 //! keeps it as `source()` and never repeats it in `Display`; `chain()`
 //! renders the error and its causes on one line, for a message or a log
 //! field. `Contended` is a create that lost its race twice; `VersionConflict` is the
-//! optimistic lock; `InvalidPath` / `InvalidFilter` / `InvalidTail` / `InvalidLimit` are
-//! validation; `NotFound` is a missing note; `Storage` is everything the
-//! adapter could not do. The space errors are `SpaceNotFound` (no such space,
-//! a kind of its own so that nobody takes it for a missing note and creates
-//! the note again), `SpaceExists` (a conflict on the name) and
-//! `InvalidSpaceName` (validation).
+//! optimistic lock; `InvalidPath` / `InvalidFilter` / `InvalidTail` /
+//! `InvalidLines` / `InvalidLimit` are validation; `NotFound` is a missing
+//! note; `Storage` is everything the adapter could not do. The space errors
+//! are `SpaceNotFound` (no such space, a kind of its own so that nobody takes
+//! it for a missing note and creates the note again), `SpaceExists` (a
+//! conflict on the name) and `InvalidSpaceName` (validation). Which errors are
+//! validation, and of which [`ValidationKind`], is answered by
+//! [`CoreError::validation_kind`] alone (built, with its inverse
+//! [`CoreError::validation`], from one list in `error`); how a transport
+//! spells a kind on its wire is the transport's.
 //!
 //! The core never logs. It returns errors; the transport decides what to
 //! record and at which level. A chain may name a path (a constraint message
@@ -182,10 +231,11 @@ pub mod port;
 pub mod service;
 
 pub use domain::{
-    DumpEntry, Field, Filter, Note, NoteMeta, NotePath, NoteView, Op, Page, PageOut, Revision,
-    RevisionMeta, SearchHit, Space, SpaceId, SpaceName, Tail, WriteOutcome,
+    DumpEntry, Excerpt, Field, Filter, LineRange, Lines, ListHint, Listing, Note, NoteMeta,
+    NotePath, NoteView, Op, Page, PageOut, PrefixHint, PrefixProbe, PrefixScan, ReadRequest,
+    Revision, RevisionMeta, SearchHit, Space, SpaceId, SpaceName, Tail, WriteOutcome,
 };
-pub use error::CoreError;
+pub use error::{CoreError, ValidationKind};
 pub use memory::{MemoryNoteRepo, MemorySpaces};
 pub use pg::{PgNoteRepo, PgSpaces};
 pub use port::{NoteRepo, OpenSpace, PutResult, Spaces};

@@ -1,7 +1,10 @@
 //! [`NoteService`]: the use cases. Each method validates its inputs with
 //! the domain types and then makes exactly one repository call. There is no
 //! other logic here on purpose; if a method grows a second step, that step
-//! probably belongs in the domain or the adapter.
+//! probably belongs in the domain or the adapter. `read` hands the arguments
+//! to [`crate::domain::Excerpt::parse`], and `list` asks
+//! [`crate::domain::PrefixProbe::for_listing`] whether to look at an empty
+//! listing; the service decides neither.
 //!
 //! A `NoteService` works inside one space, because the repository it wraps
 //! is the notes of one space ([`NoteRepo`]). [`SpaceService`] is how a
@@ -16,8 +19,9 @@
 use std::sync::Arc;
 
 use crate::domain::{
-    normalize_append, validate_prefix, DumpEntry, Filter, Note, NoteMeta, NotePath, NoteView, Page,
-    PageOut, Revision, RevisionMeta, SearchHit, Space, SpaceName, Tail, WriteOutcome,
+    normalize_append, validate_prefix, DumpEntry, Excerpt, Filter, ListHint, Listing, Note,
+    NotePath, NoteView, Page, PageOut, PrefixProbe, ReadRequest, Revision, RevisionMeta, SearchHit,
+    Space, SpaceName, WriteOutcome,
 };
 use crate::error::CoreError;
 use crate::port::{NoteRepo, Spaces};
@@ -109,21 +113,19 @@ impl NoteService {
             .ok_or_else(|| CoreError::NotFound(path.into_string()))
     }
 
-    /// Read one note, optionally only its end: `tail_lines` selects the
-    /// last lines and `max_bytes` caps what is returned (see [`Tail`]; a
-    /// zero for either is [`CoreError::InvalidTail`]). The view carries the
-    /// whole body's `size` and `truncated`; a truncated body must not be
-    /// written back with `put`.
-    pub async fn read(
-        &self,
-        path: &str,
-        tail_lines: Option<u32>,
-        max_bytes: Option<u32>,
-    ) -> Result<NoteView, CoreError> {
+    /// Read one note, optionally only a part of it: the end (`tail_lines`,
+    /// `max_bytes`; see [`crate::domain::Tail`], a zero is
+    /// [`CoreError::InvalidTail`]) or a range of lines (`first_line`,
+    /// `last_line`; see [`crate::domain::LineRange`]; a zero, a reversed or an
+    /// outside range, or a combination with the tail arguments, is
+    /// [`CoreError::InvalidLines`]). [`Excerpt::parse`] judges the arguments.
+    /// The view carries the whole body's `size` and `truncated`; a truncated
+    /// body must not be written back with `put`.
+    pub async fn read(&self, path: &str, req: &ReadRequest) -> Result<NoteView, CoreError> {
         let path = NotePath::parse(path)?;
-        let tail = Tail::new(tail_lines, max_bytes)?;
+        let excerpt = Excerpt::parse(req)?;
         self.repo
-            .get_view(&path, &tail)
+            .get_view(&path, &excerpt)
             .await?
             .ok_or_else(|| CoreError::NotFound(path.into_string()))
     }
@@ -168,14 +170,22 @@ impl NoteService {
         Ok(WriteOutcome::of(&note, true))
     }
 
-    /// List note metadata under a prefix with optional filters.
+    /// List note metadata under a prefix with optional filters. With
+    /// [`ListHint::Want`] the repository is also handed a [`PrefixProbe`]
+    /// ([`PrefixProbe::for_listing`] decides whether there is one), and an
+    /// empty page then carries a [`crate::domain::PrefixHint`]; with
+    /// [`ListHint::Skip`] no probe is made and the hint is always `NotLooked`,
+    /// so a local adapter runs no lookup. (Over a remote store the remote's own
+    /// `note_list` always looks and the answer is ignored; nothing on the wire
+    /// says "skip".) Either way it is one repository call.
     pub async fn list(
         &self,
         prefix: Option<&str>,
         filters: &[FilterInput],
         limit: Option<u32>,
         cursor: Option<String>,
-    ) -> Result<PageOut<NoteMeta>, CoreError> {
+        want: ListHint,
+    ) -> Result<Listing, CoreError> {
         let prefix = prefix.unwrap_or("");
         validate_prefix(prefix)?;
         let filters = filters
@@ -183,7 +193,13 @@ impl NoteService {
             .map(|f| Filter::parse(&f.field, &f.op, &f.value))
             .collect::<Result<Vec<_>, _>>()?;
         let page = Page::new(limit, cursor)?;
-        self.repo.list(prefix, &filters, &page).await
+        let probe = match want {
+            ListHint::Want => PrefixProbe::for_listing(prefix, page.cursor.as_deref()),
+            ListHint::Skip => None,
+        };
+        self.repo
+            .list(prefix, &filters, &page, probe.as_ref())
+            .await
     }
 
     /// Case-insensitive substring search over paths and bodies under a prefix.
@@ -239,10 +255,40 @@ impl NoteService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::{NoteMeta, PrefixHint};
     use crate::memory::{MemoryNoteRepo, MemorySpaces};
 
     fn svc() -> NoteService {
         NoteService::new(Arc::new(MemoryNoteRepo::default()))
+    }
+
+    /// The page of a listing made without a hint.
+    async fn pages(
+        s: &NoteService,
+        prefix: Option<&str>,
+        filters: &[FilterInput],
+        limit: Option<u32>,
+        cursor: Option<String>,
+    ) -> Result<PageOut<NoteMeta>, CoreError> {
+        s.list(prefix, filters, limit, cursor, ListHint::Skip)
+            .await
+            .map(|l| l.into_parts().0)
+    }
+
+    fn lines(first: Option<u32>, last: Option<u32>) -> ReadRequest {
+        ReadRequest {
+            first_line: first,
+            last_line: last,
+            ..Default::default()
+        }
+    }
+
+    fn tail_req(l: Option<u32>, m: Option<u32>) -> ReadRequest {
+        ReadRequest {
+            tail_lines: l,
+            max_bytes: m,
+            ..Default::default()
+        }
     }
 
     #[tokio::test]
@@ -271,9 +317,7 @@ mod tests {
             in_b.notes.get("n/x.md").await,
             Err(CoreError::NotFound(_))
         ));
-        assert!(in_b
-            .notes
-            .list(None, &[], None, None)
+        assert!(pages(&in_b.notes, None, &[], None, None)
             .await
             .unwrap()
             .items
@@ -316,14 +360,14 @@ mod tests {
         let s = svc();
         s.put("n/a.md", "x", None, "t").await.unwrap();
         assert!(matches!(
-            s.list(None, &[], Some(0), None).await,
+            pages(&s, None, &[], Some(0), None).await,
             Err(CoreError::InvalidLimit(_))
         ));
         assert!(matches!(
-            s.list(None, &[], Some(1001), None).await,
+            pages(&s, None, &[], Some(1001), None).await,
             Err(CoreError::InvalidLimit(_))
         ));
-        assert!(s.list(None, &[], Some(1000), None).await.is_ok());
+        assert!(pages(&s, None, &[], Some(1000), None).await.is_ok());
         assert!(matches!(
             s.search("x", None, Some(1001), None).await,
             Err(CoreError::InvalidLimit(_))
@@ -349,34 +393,147 @@ mod tests {
         let s = svc();
         s.put("n/j.md", "l1\nl2\nl3\n", None, "t").await.unwrap();
 
-        let whole = s.read("n/j.md", None, None).await.unwrap();
+        let whole = s.read("n/j.md", &ReadRequest::default()).await.unwrap();
         assert_eq!(whole.body, "l1\nl2\nl3\n");
         assert!(!whole.truncated);
         assert_eq!(whole.size, 9);
 
-        let t = s.read("n/j.md", Some(1), None).await.unwrap();
+        let t = s.read("n/j.md", &tail_req(Some(1), None)).await.unwrap();
         assert_eq!(t.body, "l3\n");
         assert!(t.truncated);
         assert_eq!(t.size, 9);
         assert_eq!(t.version, 1);
 
-        let c = s.read("n/j.md", Some(3), Some(4)).await.unwrap();
+        let c = s.read("n/j.md", &tail_req(Some(3), Some(4))).await.unwrap();
         assert_eq!(c.body, "l3\n");
 
         for (l, m) in [(Some(0), None), (None, Some(0))] {
             assert!(matches!(
-                s.read("n/j.md", l, m).await.unwrap_err(),
+                s.read("n/j.md", &tail_req(l, m)).await.unwrap_err(),
                 CoreError::InvalidTail(_)
             ));
         }
         assert!(matches!(
-            s.read("n/none.md", Some(1), None).await.unwrap_err(),
+            s.read("n/none.md", &tail_req(Some(1), None))
+                .await
+                .unwrap_err(),
             CoreError::NotFound(_)
         ));
         assert!(matches!(
-            s.read("../x", None, None).await.unwrap_err(),
+            s.read("../x", &ReadRequest::default()).await.unwrap_err(),
             CoreError::InvalidPath(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn read_a_range_of_lines() {
+        let s = svc();
+        s.put("n/j.md", "l1\nl2\nl3\n", None, "t").await.unwrap();
+
+        let mid = s.read("n/j.md", &lines(Some(2), Some(2))).await.unwrap();
+        assert_eq!(mid.body, "l2\n");
+        assert!(mid.truncated);
+        assert_eq!(mid.size, 9);
+
+        let from = s.read("n/j.md", &lines(Some(2), None)).await.unwrap();
+        assert_eq!(from.body, "l2\nl3\n");
+
+        let all = s.read("n/j.md", &lines(Some(1), Some(3))).await.unwrap();
+        assert_eq!(all.body, "l1\nl2\nl3\n");
+        assert!(!all.truncated);
+
+        for bad in [
+            lines(Some(0), None),
+            lines(Some(3), Some(2)),
+            lines(Some(4), None),
+            lines(None, Some(4)),
+            ReadRequest {
+                first_line: Some(1),
+                tail_lines: Some(1),
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                matches!(
+                    s.read("n/j.md", &bad).await.unwrap_err(),
+                    CoreError::InvalidLines(_)
+                ),
+                "{bad:?}"
+            );
+        }
+        let e = s
+            .read("n/j.md", &lines(Some(4), Some(5)))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("it has 3 lines"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn list_hint_for_an_empty_page() {
+        let s = svc();
+        s.put("projects/foo-proto/a.md", "x", None, "t")
+            .await
+            .unwrap();
+        s.put("projects/foo-proto/b.md", "x", None, "bot")
+            .await
+            .unwrap();
+        let want = |prefix: &'static str, filters: Vec<FilterInput>, cursor: Option<String>| {
+            let s = s.clone();
+            async move {
+                s.list(Some(prefix), &filters, None, cursor, ListHint::Want)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // not empty: no hint
+        let l = want("projects/", vec![], None).await;
+        assert_eq!(l.page().items.len(), 2);
+        assert_eq!(l.hint(), &PrefixHint::NotLooked);
+
+        // empty prefix: nothing to compare
+        let l = want("", vec![], None).await;
+        assert_eq!(l.hint(), &PrefixHint::NotLooked);
+
+        // empty, nothing near
+        let l = want("lists/", vec![], None).await;
+        assert!(l.page().items.is_empty());
+        assert_eq!(l.hint(), &PrefixHint::Nearby(vec![]));
+
+        // empty, a near directory
+        let l = want("projects/foo/", vec![], None).await;
+        assert_eq!(
+            l.hint(),
+            &PrefixHint::Nearby(vec!["projects/foo-proto/".to_string()])
+        );
+
+        // the filter removed every note under the prefix
+        let l = want(
+            "projects/foo-proto/",
+            vec![f("updated_by", "eq", "nobody")],
+            None,
+        )
+        .await;
+        assert!(l.page().items.is_empty());
+        assert_eq!(l.hint(), &PrefixHint::PrefixHasNotes);
+
+        // a cursor means a later page: no hint
+        let l = want("projects/foo/", vec![], Some("zzz".to_string())).await;
+        assert_eq!(l.hint(), &PrefixHint::NotLooked);
+    }
+
+    #[tokio::test]
+    async fn list_skip_never_looks() {
+        let s = svc();
+        s.put("projects/foo-proto/a.md", "x", None, "t")
+            .await
+            .unwrap();
+        let l = s
+            .list(Some("projects/foo/"), &[], None, None, ListHint::Skip)
+            .await
+            .unwrap();
+        assert!(l.page().items.is_empty());
+        assert_eq!(l.hint(), &PrefixHint::NotLooked);
     }
 
     #[tokio::test]
@@ -523,36 +680,33 @@ mod tests {
             .await
             .unwrap();
         }
-        let all = s.list(None, &[], None, None).await.unwrap();
+        let all = pages(&s, None, &[], None, None).await.unwrap();
         assert_eq!(all.items.len(), 4);
         assert_eq!(all.next_cursor, None);
         assert_eq!(all.items[0].size, 4);
 
-        let t = s.list(Some("tasks/"), &[], None, None).await.unwrap();
+        let t = pages(&s, Some("tasks/"), &[], None, None).await.unwrap();
         assert_eq!(t.items.len(), 2);
 
-        let by = s
-            .list(None, &[f("updated_by", "eq", "bot")], None, None)
+        let by = pages(&s, None, &[f("updated_by", "eq", "bot")], None, None)
             .await
             .unwrap();
         assert_eq!(by.items.len(), 2);
 
-        let like = s
-            .list(None, &[f("path", "like", "%/j.md")], None, None)
+        let like = pages(&s, None, &[f("path", "like", "%/j.md")], None, None)
             .await
             .unwrap();
         assert_eq!(like.items.len(), 2);
 
-        let page1 = s.list(None, &[], Some(3), None).await.unwrap();
+        let page1 = pages(&s, None, &[], Some(3), None).await.unwrap();
         assert_eq!(page1.items.len(), 3);
         let cursor = page1.next_cursor.clone().expect("more rows");
-        let page2 = s.list(None, &[], Some(3), Some(cursor)).await.unwrap();
+        let page2 = pages(&s, None, &[], Some(3), Some(cursor)).await.unwrap();
         assert_eq!(page2.items.len(), 1);
         assert_eq!(page2.next_cursor, None);
 
-        assert!(s.list(Some("a b"), &[], None, None).await.is_err());
-        assert!(s
-            .list(None, &[f("body", "eq", "x")], None, None)
+        assert!(pages(&s, Some("a b"), &[], None, None).await.is_err());
+        assert!(pages(&s, None, &[f("body", "eq", "x")], None, None)
             .await
             .is_err());
     }
