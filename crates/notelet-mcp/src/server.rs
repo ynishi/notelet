@@ -37,13 +37,17 @@
 //!
 //! No tool takes a space argument, and none can name another space: which
 //! space a call reaches is decided by the credential or the start-up
-//! configuration only. The one tool that mentions the space is the read-only
-//! `space_current`, which answers `{ "id": <n>, "name": "<name>" }` for the
-//! space of the call, so that an agent knows where it is and a process that
-//! uses this notelet as its store ([`crate::remote`]) learns which space its
-//! token reaches. A write that reaches a space deleted while the process ran
-//! answers `kind: "SpaceNotFound"`, which is not the `NotFound` of a missing
-//! note, so that an agent does not create the note again.
+//! configuration only. A URL can name a space (`/mcp/s/<space>`), but only as
+//! a check made before rmcp sees the request: it must be the space the
+//! credential or the configuration already decided, or the request is refused
+//! ([`crate::auth::require_bearer`], [`crate::auth::require_fixed_space`]).
+//! The one tool that mentions the space is the read-only `space_current`,
+//! which answers `{ "id": <n>, "name": "<name>" }` for the space of the call,
+//! so that an agent knows where it is and a process that uses this notelet as
+//! its store ([`crate::remote`]) learns which space its token reaches. A
+//! write that reaches a space deleted while the process ran answers `kind:
+//! "SpaceNotFound"`, which is not the `NotFound` of a missing note, so that
+//! an agent does not create the note again.
 //!
 //! # What `tools/list` declares
 //!
@@ -1209,18 +1213,31 @@ pub(crate) fn build_router(access: &Access, cfg: &Config) -> axum::Router {
         http_config,
     );
 
-    let mut mcp_router = axum::Router::new().nest_service("/mcp", mcp);
-    // `/mcp` takes the bearer token only: the view's cookie (`login`) is not
-    // a credential here
-    if let Access::Tokens { resolver, .. } = access {
-        let resolver = Arc::clone(resolver);
-        mcp_router = mcp_router.layer(axum::middleware::from_fn(
-            move |req: axum::extract::Request, next: axum::middleware::Next| {
-                let resolver = Arc::clone(&resolver);
-                async move { crate::auth::require_bearer(resolver, req, next).await }
-            },
-        ));
-    }
+    // one service for `/mcp` and `/mcp/s/<space>`: rmcp does not look at the
+    // path, so the middleware below is what makes the URL's space count
+    let mcp_router = axum::Router::new().nest_service("/mcp", mcp);
+    let mcp_router = match access {
+        // `/mcp` takes the bearer token only: the view's cookie (`login`) is
+        // not a credential here
+        Access::Tokens { resolver, .. } => {
+            let resolver = Arc::clone(resolver);
+            mcp_router.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let resolver = Arc::clone(&resolver);
+                    async move { crate::auth::require_bearer(resolver, req, next).await }
+                },
+            ))
+        }
+        Access::Open(bound) => {
+            let bound = bound.clone();
+            mcp_router.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let bound = bound.clone();
+                    async move { crate::auth::require_fixed_space(bound, req, next).await }
+                },
+            ))
+        }
+    };
     axum::Router::new()
         .route("/healthz", axum::routing::get(|| async { "ok" }))
         .merge(mcp_router)
@@ -2343,13 +2360,26 @@ mod boundary_tests {
         session: Option<&str>,
         body: Value,
     ) -> (StatusCode, Option<String>, Value) {
+        rpc_at(app, "/mcp", Some(token), session, body).await
+    }
+
+    /// [`rpc`] to `path`, with `token` as the bearer when given.
+    async fn rpc_at(
+        app: &axum::Router,
+        path: &str,
+        token: Option<&str>,
+        session: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Option<String>, Value) {
         let mut req = Request::builder()
             .method("POST")
-            .uri("/mcp")
+            .uri(path)
             .header(header::HOST, "localhost")
             .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ACCEPT, "application/json, text/event-stream")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+            .header(header::ACCEPT, "application/json, text/event-stream");
+        if let Some(token) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
         if let Some(sid) = session {
             req = req.header("mcp-session-id", sid);
             req = req.header("mcp-protocol-version", "2025-11-25");
@@ -2378,6 +2408,55 @@ mod boundary_tests {
                 .unwrap_or(Value::Null)
         });
         (status, sid, value)
+    }
+
+    /// The `initialize` request of a test client.
+    fn initialize() -> Value {
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"}
+        }})
+    }
+
+    /// Open an MCP session with `token` at `path` (initialize + initialized).
+    async fn open_session_at(app: &axum::Router, path: &str, token: &str) -> String {
+        let (st, sid, init) = rpc_at(app, path, Some(token), None, initialize()).await;
+        assert_eq!(st, StatusCode::OK, "{init}");
+        let sid = sid.expect("session id");
+        let (st, _, _) = rpc_at(
+            app,
+            path,
+            Some(token),
+            Some(&sid),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+        sid
+    }
+
+    /// One `tools/call` at `path` that must succeed; its answer.
+    async fn call_at(
+        app: &axum::Router,
+        path: &str,
+        token: &str,
+        sid: &str,
+        name: &str,
+        args: Value,
+    ) -> Value {
+        let (st, _, v) = rpc_at(
+            app,
+            path,
+            Some(token),
+            Some(sid),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                   "params": {"name": name, "arguments": args}}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_ne!(v["result"]["isError"], true, "{v}");
+        answer(&v)
     }
 
     /// Open an MCP session with `token` (initialize + initialized).
@@ -2890,6 +2969,176 @@ mod boundary_tests {
         assert_eq!(
             (note.body.as_str(), note.updated_by.as_str()),
             ("from the beta token", "bob")
+        );
+    }
+
+    /// `/mcp/s/<space>` with a token of that space is the same server as
+    /// `/mcp`: it answers that space and writes there.
+    #[tokio::test]
+    async fn a_url_space_serves_a_token_of_that_space() {
+        let (app, spaces) = two_spaces().await;
+        for path in ["/mcp/s/alpha", "/mcp/s/alpha/"] {
+            let sid = open_session_at(&app, path, "token-a").await;
+            let here = call_at(&app, path, "token-a", &sid, "space_current", json!({})).await;
+            assert_eq!(here["name"], "alpha", "{path}");
+        }
+        let sid = open_session_at(&app, "/mcp/s/beta", "token-b").await;
+        call_at(
+            &app,
+            "/mcp/s/beta",
+            "token-b",
+            &sid,
+            "note_put",
+            json!({"path": "n/url.md", "body": "by url"}),
+        )
+        .await;
+        let note = notes_of(&spaces, "beta")
+            .await
+            .get("n/url.md")
+            .await
+            .unwrap();
+        assert_eq!(
+            (note.body.as_str(), note.updated_by.as_str()),
+            ("by url", "bob")
+        );
+        assert!(notes_of(&spaces, "alpha")
+            .await
+            .get("n/url.md")
+            .await
+            .is_err());
+    }
+
+    /// The URL's space must be the token's: a token of another space, a
+    /// space that does not exist, a string that is not a space name, a URL
+    /// that names no one space and a missing or unknown token all get the
+    /// same `401`, so the answer says nothing about which spaces exist. None
+    /// of them is served in the token's own space.
+    #[tokio::test]
+    async fn a_url_space_refuses_everything_but_a_token_of_that_space() {
+        let (app, _spaces) = two_spaces().await;
+        let refused = |path: &'static str, token: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot({
+                        let mut req = Request::builder()
+                            .method("POST")
+                            .uri(path)
+                            .header(header::HOST, "localhost")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(header::ACCEPT, "application/json, text/event-stream");
+                        if let Some(t) = token {
+                            req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+                        }
+                        req.body(Body::from(initialize().to_string())).unwrap()
+                    })
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let unknown = refused("/mcp/s/alpha", Some("token-evil")).await;
+        assert_eq!(unknown.0, StatusCode::UNAUTHORIZED);
+        for (path, token) in [
+            ("/mcp/s/alpha", Some("token-b")),
+            ("/mcp/s/beta", Some("token-a")),
+            ("/mcp/s/gamma", Some("token-a")),
+            ("/mcp/s/Alpha", Some("token-a")),
+            ("/mcp/s/alpha", None),
+            ("/mcp/s/gamma", None),
+            ("/mcp/s", Some("token-a")),
+            ("/mcp/s/", Some("token-a")),
+            ("/mcp/s/alpha/x", Some("token-a")),
+            ("/mcp/s//alpha", Some("token-a")),
+        ] {
+            assert_eq!(refused(path, token).await, unknown, "{path} {token:?}");
+        }
+    }
+
+    /// The URL is checked on every request, not only when the session is
+    /// opened: a call over a session of `/mcp/s/alpha` with beta's token is
+    /// refused and writes nothing anywhere.
+    #[tokio::test]
+    async fn a_url_space_is_checked_on_every_call_of_a_session() {
+        let (app, spaces) = two_spaces().await;
+        let sid = open_session_at(&app, "/mcp/s/alpha", "token-a").await;
+        let (st, _, _) = rpc_at(
+            &app,
+            "/mcp/s/alpha",
+            Some("token-b"),
+            Some(&sid),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                   "params": {"name": "note_put",
+                              "arguments": {"path": "n/x.md", "body": "x"}}}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        for space in ["alpha", "beta"] {
+            assert!(notes_of(&spaces, space).await.get("n/x.md").await.is_err());
+        }
+        // a token of alpha other than the one that opened the session is fine
+        let here = call_at(
+            &app,
+            "/mcp/s/alpha",
+            "token-a2",
+            &sid,
+            "space_current",
+            json!({}),
+        )
+        .await;
+        assert_eq!(here["name"], "alpha");
+    }
+
+    /// Without tokens (loopback, one fixed space) the URL's space must be the
+    /// fixed one: another is `404` (there is no secret to keep), after the
+    /// loopback `Host` check. `/mcp` is unchanged.
+    #[tokio::test]
+    async fn without_tokens_a_url_space_must_be_the_fixed_space() {
+        let spaces = SpaceService::new(Arc::new(MemorySpaces::default()));
+        spaces.create(&name("alpha")).await.unwrap();
+        spaces.create(&name("beta")).await.unwrap();
+        let bound = Bound::open(&spaces, &name("alpha"), Actor::new("local"))
+            .await
+            .unwrap();
+        let app = build_router(&Access::Open(bound), &config());
+        let post = |path: &'static str, host: &'static str| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header(header::HOST, host)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::ACCEPT, "application/json, text/event-stream")
+                        .body(Body::from(initialize().to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        assert_eq!(post("/mcp/s/alpha", "localhost").await, StatusCode::OK);
+        assert_eq!(post("/mcp", "localhost").await, StatusCode::OK);
+        for other in ["/mcp/s/beta", "/mcp/s/gamma", "/mcp/s/", "/mcp/s/alpha/x"] {
+            assert_eq!(
+                post(other, "localhost").await,
+                StatusCode::NOT_FOUND,
+                "{other}"
+            );
+        }
+        assert_eq!(
+            post("/mcp/s/alpha", "evil.example").await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post("/mcp/s/beta", "evil.example").await,
+            StatusCode::FORBIDDEN
         );
     }
 

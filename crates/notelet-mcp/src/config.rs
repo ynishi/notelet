@@ -5,7 +5,7 @@
 //! | variable | meaning | default |
 //! |---|---|---|
 //! | `NOTELET_DATABASE_URL` (or `DATABASE_URL`) | Postgres connection string | required, unless `NOTELET_REMOTE_URL` is set |
-//! | `NOTELET_REMOTE_URL` | MCP endpoint of another notelet (`http(s)://host/mcp`): `serve` and `stdio` use it as their store instead of Postgres (see [`crate::remote`]) | none |
+//! | `NOTELET_REMOTE_URL` | MCP endpoint of another notelet (`http(s)://host/mcp`, or `.../mcp/s/<space>` to have the remote refuse a token of another space): `serve` and `stdio` use it as their store instead of Postgres (see [`crate::remote`]) | none |
 //! | `NOTELET_REMOTE_TOKEN` | bearer token presented to the remote; it selects the actor the remote records **and the space** the remote reaches for this process | none |
 //! | `NOTELET_REMOTE_TOKEN_FILE` | read that token from this file instead (wins over `NOTELET_REMOTE_TOKEN`; trailing newline stripped) | none |
 //! | `NOTELET_LOCAL_CACHE` | `true` switches on the local cache of `stdio` with a remote store (see [`crate::local_cache`]): reads come from a local copy kept current by polling, and the copy is kept on disk under `$XDG_CACHE_HOME/notelet/<key>/` (else `$HOME/.cache`, on macOS `$HOME/Library/Caches`), `<key>` made from the remote URL **and the digest of the remote token** ([`cache_dir`]). Read only by `stdio` with `NOTELET_REMOTE_URL`, as a boolean: unset or empty is `false`, anything but `true` or `false` stops that start. No other command reads it | `false` |

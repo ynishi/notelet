@@ -589,7 +589,7 @@ fn unauthorized(target: &Target) -> Response {
 
 /// Whether the request's `Host` (or, when there is no `Host` header as with
 /// HTTP/2, the request URI's authority) is loopback.
-fn host_is_loopback(req: &Request) -> bool {
+pub(crate) fn host_is_loopback(req: &Request) -> bool {
     let host = match req.headers().get(header::HOST) {
         Some(v) => v.to_str().ok(),
         None => req.uri().authority().map(|a| a.as_str()),

@@ -1,7 +1,7 @@
 //! `notelet-mcp`: the transport binary. It owns nothing but wiring.
 //!
 //! ```text
-//! notelet-mcp serve     # streamable HTTP MCP at http://<bind>/mcp (default), read-only view at /ui/s/<space>/
+//! notelet-mcp serve     # streamable HTTP MCP at http://<bind>/mcp (default) and /mcp/s/<space>, read-only view at /ui/s/<space>/
 //! notelet-mcp stdio     # the same server over stdin/stdout, for local clients
 //! notelet-mcp migrate   # apply migrations and exit
 //! notelet-mcp import <dir> --space <name> [--prefix <p>] [--dry-run]   # file tree -> notes (operator)
@@ -63,7 +63,11 @@
 //! - **Knowing where you are.** The read-only tool `space_current` answers the
 //!   id and name of the call's space. The browser view puts the space in every
 //!   URL and in its heading, and a token of another space gets `401`
-//!   ([`ui`]). The local cache of a remote is keyed by URL and token and
+//!   ([`ui`]). A client can be registered at `/mcp/s/<space>` the same way:
+//!   the URL then says which space the registration is for, and a token of
+//!   another space gets the same `401` as a wrong token, never the token's
+//!   own space ([`auth::McpUrl`], [`auth::require_bearer`]). The URL selects
+//!   nothing; `/mcp` keeps serving the token's space. The local cache of a remote is keyed by URL and token and
 //!   remembers the space it mirrored, and drops its snapshot when the remote
 //!   reports another ([`local_cache`]).
 //! - **Managing spaces** is the operator's: `notelet-mcp space list | create

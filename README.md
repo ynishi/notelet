@@ -69,7 +69,7 @@ export NOTELET_SPACE=alpha                      # database only: the space when 
 export NOTELET_BIND=127.0.0.1:8490              # default; non-loopback requires a token
 export NOTELET_FILE_ROOT=/path/to/work          # an existing directory, as an absolute path (notelet does not expand `~` or `$HOME`), outside any repository checkout: switches on local mode (to_file / from_file / note_restore) for stdio, and for a loopback serve with a token; unset = no file access
 export RUST_LOG=info                            # log level; default info
-notelet-mcp serve                               # streamable HTTP at /mcp, /healthz open
+notelet-mcp serve                               # streamable HTTP at /mcp (and /mcp/s/<space>), /healthz open
 notelet-mcp stdio                               # one local client over stdin/stdout
 notelet-mcp migrate                             # apply migrations and exit
 notelet-mcp space list                          # operator commands for spaces, see "Spaces" below
@@ -146,6 +146,23 @@ url = "https://<host>/mcp"
 bearer_token_env_var = "NOTELET_TOKEN"
 ```
 
+A client can also name the space in the URL, `/mcp/s/<space>`, the same form as the browser view's `/ui/s/<space>/`. The token still decides the space: the URL only has to agree with it, and a token of another space, an unknown space and a wrong token all get the same `401`. So two spaces are two registrations whose URLs say which is which, each with the token of its space (Claude Code shown; the token files are examples):
+
+```json
+{ "mcpServers": {
+  "notelet-alpha": {
+    "type": "http", "url": "https://<host>/mcp/s/alpha",
+    "headersHelper": "sh -c 'printf \"{\\\"Authorization\\\":\\\"Bearer %s\\\"}\" \"$(tr -d \"\\n\" < $HOME/.notelet/alpha.token)\"'"
+  },
+  "notelet-beta": {
+    "type": "http", "url": "https://<host>/mcp/s/beta",
+    "headersHelper": "sh -c 'printf \"{\\\"Authorization\\\":\\\"Bearer %s\\\"}\" \"$(tr -d \"\\n\" < $HOME/.notelet/beta.token)\"'"
+  }
+} }
+```
+
+A client that does not let you name a registration, or shows only its URL, can still tell the two apart this way. The client must send the token as `Authorization: Bearer`: notelet has no OAuth, so a client that offers only OAuth or no credential cannot connect, with or without a space in the URL. Without tokens (loopback only), `/mcp/s/<space>` must name `NOTELET_SPACE` and answers `404` otherwise. A path under `/mcp/s` that is not exactly one space (`/mcp/s`, `/mcp/s/a/b`) is never served in some space: it is `401` with tokens, `404` without. `/mcp` keeps working as before.
+
 ### Spaces
 
 A **space** is a named, closed set of notes in one store: the way to keep sets of notes that must not mix (say, the notes of two clients) and to manage them by name. The same path in two spaces is two independent notes, and a note and its revisions belong to exactly one space. The model is in the `notelet_core` crate doc ("Spaces"); how an entry point uses it, and what it guarantees and leaves out, is in the `notelet-mcp` crate doc ("Spaces").
@@ -153,7 +170,7 @@ A **space** is a named, closed set of notes in one store: the way to keep sets o
 - **One space per call, decided by the entry point**: the token's entry, or, for `stdio` and a `serve` without tokens, `NOTELET_SPACE`. No tool takes a space, so an agent cannot name another one. A call whose space cannot be decided is refused; there is no default space. The tool `space_current` answers `{id, name}` so an agent knows where it is.
 - **Operator commands** (database only): `notelet-mcp space list | create <name> | rename <old> <new> | delete <name> --yes`. Delete removes the space with every note and revision. There is no tool for any of it.
 - **Adding a space takes four steps**: `space create alpha`; `token dev --space alpha`; add the entry to the token table; restart. The table is read once at start-up, so after a rename or a delete fix the entries and restart too. A write that reaches a space deleted under a running server answers `kind: "SpaceNotFound"`, not `NotFound`.
-- **Two spaces at once** are two client registrations, each with its own token (and, for local mode, its own `NOTELET_FILE_ROOT`).
+- **Two spaces at once** are two client registrations, each with its own token (and, for local mode, its own `NOTELET_FILE_ROOT`). Registering each at `/mcp/s/<space>` (see "Clients") makes the URL say which space it is and refuses a token of another space.
 - **Moving notes** between spaces is by hand: `export ./move --space alpha --prefix x`, then `import ./move --space beta`. The revisions stay in the space the notes left, even after `note_delete`; only deleting that space removes them.
 
 Left as they are, on purpose:
@@ -183,7 +200,7 @@ A client of a 0.8 server keeps working against a 0.9 one (the tools keep their s
 | `/ui/s/<space>/note/<path>` | the note, with version, updated_at and size: rendered from Markdown when the last path segment has no `.` or ends in `.md` / `.markdown` / `.mdx`, otherwise shown as code with numbered lines (`id="L<n>"`) |
 | `/ui/s/<space>/search?q=&prefix=` | `note_search` hits with snippets |
 
-When tokens are configured, the browser asks for HTTP Basic credentials: any user name, any listed token as the password (looked up by its sha256 digest). The token decides the space: a token of another space, an unknown space and a wrong token all get the same `401` with `WWW-Authenticate: Basic realm="notelet/<space>", charset="UTF-8"`, so nothing about a space is revealed before authentication, and a browser asks again when the space changes. The URLs of 0.8, without `/s/<space>`, still work: after authentication they answer `303` to the same page in the token's space. Without tokens (loopback binds only) there is no credential and one fixed space (`NOTELET_SPACE`), so both `/mcp` and `/ui` accept only a loopback `Host` value (`localhost`, `127.0.0.1` or `[::1]`, any port) and answer `403` otherwise; a URL naming another space is `404`. `/mcp` keeps its bearer check and `/healthz` stays open.
+When tokens are configured, the browser asks for HTTP Basic credentials: any user name, any listed token as the password (looked up by its sha256 digest). The token decides the space: a token of another space, an unknown space and a wrong token all get the same `401` with `WWW-Authenticate: Basic realm="notelet/<space>", charset="UTF-8"`, so nothing about a space is revealed before authentication, and a browser asks again when the space changes. The URLs of 0.8, without `/s/<space>`, still work: after authentication they answer `303` to the same page in the token's space. Without tokens (loopback binds only) there is no credential and one fixed space (`NOTELET_SPACE`), so both `/mcp` and `/ui` accept only a loopback `Host` value (`localhost`, `127.0.0.1` or `[::1]`, any port) and answer `403` otherwise; a URL naming another space (`/ui/s/<space>` or `/mcp/s/<space>`) is `404`. `/mcp` keeps its bearer check and `/healthz` stays open.
 
 A phone can be signed in without typing a token: set `NOTELET_UI_SECRET_FILE` (or `NOTELET_UI_SECRET`) to a key made with `openssl rand -hex 32`, open `/ui/s/<space>/phone` on a screen signed in with Basic, and scan the QR code. It holds `https://<host>/ui/login?code=...`, valid for 300 seconds, which sets a `Secure`, `HttpOnly` session cookie for that space (7 days from the last extension, at most 30 from the login; `NOTELET_UI_SESSION_DAYS` and `NOTELET_UI_SESSION_MAX_DAYS` change them). Removing a token ends its cookies; changing the secret ends all of them. `/mcp` does not accept the cookie, and without a secret `/ui/s/<space>/phone` and `/ui/login` are `404`.
 

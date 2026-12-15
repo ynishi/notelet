@@ -16,6 +16,16 @@
 //! read-only browser view under `/ui` (see [`crate::ui`]). `/healthz` stays
 //! open so a platform health probe needs no secret.
 //!
+//! The token decides the space; a URL never does. Both doors may still *name*
+//! a space in the URL, `/ui/s/<space>/...` and `/mcp/s/<space>` ([`McpUrl`]),
+//! so that a page or a client registration says which space it is for. A
+//! named space is a check, not a choice: it must be the space of the token,
+//! and anything else (another space, a space that does not exist, a path
+//! that names no one space) is the same `401` as an unknown token (`404`
+//! without tokens, where there is nothing to keep secret). Nothing falls
+//! back to the token's own space. `/mcp` without a space is the token's
+//! space, as before.
+//!
 //! # A second way in to the view: a cookie
 //!
 //! A phone has no keyboard worth typing a token on, so the browser view has a
@@ -596,20 +606,126 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Which space a URL under `/mcp` names. `/mcp` itself names none (the token
+/// decides alone); `/mcp/s/<space>` names one, and the token must reach that
+/// very space. Read from the path the client sent, before any nesting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpUrl<'a> {
+    /// `/mcp`, or a path under it that is not under `/mcp/s/`: the space of
+    /// the token, as before the URL could name one.
+    Plain,
+    /// `/mcp/s/<segment>` (a trailing `/` allowed): the segment as written,
+    /// not yet checked against anything (it may not even be a space name).
+    Space(&'a str),
+    /// `/mcp/s`, `/mcp/s/`, or a path below `/mcp/s/<segment>/`: names no one
+    /// space, so it is refused like a space the token does not reach. It is
+    /// never served as the token's space: that would be a fallback.
+    Malformed,
+}
+
+impl<'a> McpUrl<'a> {
+    /// Read the space of a request path (`/mcp...`).
+    pub fn of(path: &'a str) -> Self {
+        let Some(rest) = path.strip_prefix("/mcp/s") else {
+            return Self::Plain;
+        };
+        let rest = match rest.strip_prefix('/') {
+            Some(rest) => rest,
+            // `/mcp/s` itself names nothing; `/mcp/sx` is another path
+            None if rest.is_empty() => return Self::Malformed,
+            None => return Self::Plain,
+        };
+        let segment = rest.strip_suffix('/').unwrap_or(rest);
+        if segment.is_empty() || segment.contains('/') {
+            Self::Malformed
+        } else {
+            Self::Space(segment)
+        }
+    }
+
+    /// The URL of a request as its client sent it: axum's `OriginalUri` when
+    /// the request went through a nested router (which strips the prefix
+    /// from the URI), its own URI otherwise.
+    pub fn of_request(req: &'a Request) -> Self {
+        let path = req
+            .extensions()
+            .get::<axum::extract::OriginalUri>()
+            .map(|o| o.0.path())
+            .unwrap_or_else(|| req.uri().path());
+        Self::of(path)
+    }
+}
+
+/// The answer to every refused `/mcp` request with tokens: a missing or
+/// unknown token, a URL naming a space the token does not reach (or a space
+/// that does not exist), and a URL that names no one space. One answer, so
+/// that nothing about a space is revealed, before authentication or after.
+fn bearer_refused() -> Response {
+    (StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response()
+}
+
 /// axum middleware for `/mcp`: reject with 401 unless the bearer token is
 /// listed; on a hit, put its [`Bound`] in the request extensions, where the
 /// tool handlers read it ([`Binding::resolve`]).
+///
+/// When the URL names a space (`/mcp/s/<space>`, see [`McpUrl`]), the space
+/// of the token must be that space: the URL selects nothing, it only says
+/// which space the client was registered for, so a client that holds a token
+/// of another space is refused instead of being served in that other space.
+/// The refusal is the same `401` as an unknown token. The space is asked of
+/// the token's [`Bound`] once per such request: free for a database, one
+/// round trip for a remote store (`502` when the remote does not answer), so
+/// that a token moved on the remote is refused at once. `/mcp` without a
+/// space is unchanged and costs nothing more.
 pub async fn require_bearer(resolver: Arc<Resolver>, mut req: Request, next: Next) -> Response {
-    match bearer_token(req.headers())
+    let Some(bound) = bearer_token(req.headers())
         .and_then(|t| resolver.resolve(t))
         .cloned()
-    {
-        Some(bound) => {
-            req.extensions_mut().insert(bound);
-            next.run(req).await
-        }
-        None => (StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response(),
+    else {
+        return bearer_refused();
+    };
+    match McpUrl::of_request(&req) {
+        McpUrl::Plain => {}
+        McpUrl::Malformed => return bearer_refused(),
+        McpUrl::Space(segment) => match bound.space().get().await {
+            Ok(space) if space.name.as_str() == segment => {}
+            Ok(_) => return bearer_refused(),
+            Err(e) => {
+                tracing::error!(error = %e.chain(), "mcp request: the space of the token could not be read");
+                return (StatusCode::BAD_GATEWAY, "the store did not answer").into_response();
+            }
+        },
     }
+    req.extensions_mut().insert(bound);
+    next.run(req).await
+}
+
+/// axum middleware for `/mcp` without tokens (a loopback `serve`, one fixed
+/// space): a URL that names a space must name that one. There is no
+/// credential and so nothing to keep secret: a URL naming another space, or
+/// no one space, is `404`, after the same loopback `Host` check rmcp applies
+/// (`403` otherwise), so that a page reached by DNS rebinding learns nothing
+/// either. `/mcp` without a space is passed through untouched.
+pub async fn require_fixed_space(bound: Bound, req: Request, next: Next) -> Response {
+    let segment = match McpUrl::of_request(&req) {
+        McpUrl::Plain => return next.run(req).await,
+        McpUrl::Space(segment) => Some(segment),
+        McpUrl::Malformed => None,
+    };
+    if !crate::ui::host_is_loopback(&req) {
+        return (StatusCode::FORBIDDEN, "forbidden: host not allowed").into_response();
+    }
+    let space = match bound.space().get().await {
+        Ok(space) => space,
+        Err(e) => {
+            tracing::error!(error = %e.chain(), "mcp request: the space could not be read");
+            return (StatusCode::BAD_GATEWAY, "the store did not answer").into_response();
+        }
+    };
+    if segment != Some(space.name.as_str()) {
+        return (StatusCode::NOT_FOUND, "no such space").into_response();
+    }
+    next.run(req).await
 }
 
 /// Fixtures for the tests of this crate that need a bound space.
@@ -686,6 +802,28 @@ mod tests {
         assert_eq!(t.len(), 1);
         assert!(t.contains(&digest("abc")));
         assert!(t.lookup("abd").is_none());
+    }
+
+    #[test]
+    fn the_space_of_an_mcp_url() {
+        use McpUrl::*;
+        for (path, want) in [
+            ("/mcp", Plain),
+            ("/mcp/", Plain),
+            ("/mcp/other", Plain),
+            ("/mcp/sx", Plain),
+            ("/mcp/s/alpha", Space("alpha")),
+            ("/mcp/s/alpha/", Space("alpha")),
+            ("/mcp/s/Not-A-Name", Space("Not-A-Name")),
+            ("/mcp/s", Malformed),
+            ("/mcp/s/", Malformed),
+            ("/mcp/s//", Malformed),
+            ("/mcp/s//alpha", Malformed),
+            ("/mcp/s/alpha/x", Malformed),
+            ("/mcp/s/alpha//", Malformed),
+        ] {
+            assert_eq!(McpUrl::of(path), want, "{path}");
+        }
     }
 
     #[test]

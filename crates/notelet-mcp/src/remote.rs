@@ -261,7 +261,9 @@ pub struct RemoteNoteRepo {
 }
 
 impl RemoteNoteRepo {
-    /// Connect to the MCP endpoint `url` (`http(s)://host/mcp`), presenting
+    /// Connect to the MCP endpoint `url` (`http(s)://host/mcp`, or
+    /// `http(s)://host/mcp/s/<space>`, which the remote refuses unless the
+    /// token is of that space), presenting
     /// `token` as the bearer credential when given. Performs the MCP
     /// handshake, so an unreachable or unauthorised remote fails here, and
     /// asks the remote's `space_current`, so a remote that does not offer it
@@ -949,6 +951,26 @@ mod tests {
             .unwrap()
             .space;
         assert_eq!(b.space(), &in_remote);
+    }
+
+    #[tokio::test]
+    async fn connect_to_a_space_url_needs_a_token_of_that_space() {
+        let mem = Arc::new(MemoryNoteRepo::default());
+        let base = serve(crate::server::build_router(
+            &alpha_access(mem.clone()),
+            &config(),
+        ))
+        .await;
+        let ok = RemoteNoteRepo::connect(&format!("{base}/s/alpha"), Some(TOKEN))
+            .await
+            .unwrap();
+        assert_eq!(ok.space().name.as_str(), "alpha");
+        let err = RemoteNoteRepo::connect(&format!("{base}/s/beta"), Some(TOKEN))
+            .await
+            .err()
+            .expect("a URL of another space must be refused");
+        assert!(matches!(err, CoreError::Storage(_)), "{err:?}");
+        assert!(!err.chain().to_string().contains(TOKEN));
     }
 
     /// The error of connecting to a server made of `handler`.
