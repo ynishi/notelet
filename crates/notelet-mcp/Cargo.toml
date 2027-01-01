@@ -35,12 +35,12 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 schemars = "1"
-pulldown-cmark = { version = "0.13.4", default-features = false, features = ["html"] }
+pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 clap = { version = "4", features = ["derive", "env"] }
 async-trait = { workspace = true }
-rustls = { version = "0.23.45", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 axum = "0.8"
-rmcp = { version = "3", features = [
+rmcp = { version = "3.9", features = [
     "server",
     "macros",
     "transport-streamable-http-server",
