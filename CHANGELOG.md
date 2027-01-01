@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows Keep
 
 ## [Unreleased]
 
+## [0.12.1](https://github.com/ynishi/notelet/compare/v0.12.0...v0.12.1) - 2027-01-01
+
+### Fixed
+
+- send a held file once the secret check finds nothing in it any more
+- name the files watch could not send, skip text with NUL, and hold only real private key headers
+
 ## [0.12.0](https://github.com/ynishi/notelet/compare/v0.11.0...v0.12.0) - 2027-01-01
 
 ### Added
