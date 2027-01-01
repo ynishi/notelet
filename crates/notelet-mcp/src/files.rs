@@ -7,14 +7,18 @@
 //! "mark"`, then `note_restore`). The point is that a large body never passes
 //! through the model's context: the model edits a file and names it.
 //! This module is the part that touches the disk and parses the marker file;
-//! the tools are in [`crate::server`].
+//! the tools are in [`crate::server`]. On the paths the operator names,
+//! `note_put` and `note_append` also write the file by themselves: what they
+//! decide is [`crate::write_files`], which reaches the disk through here.
 //!
 //! # Files carry no space
 //!
 //! A file under the root does not record which space its body came from, and
 //! nothing here checks. Two client registrations that share a root can carry
 //! a body from one space into another: `to_file` in one, `from_file` in the
-//! other. This is known and left as it is on purpose: splitting the root by
+//! other. With `NOTELET_WRITE_FILES` set, a `serve` whose tokens reach more
+//! than one space does not start, since there it would take no second
+//! registration to do so. Otherwise this is known and left as it is on purpose: splitting the root by
 //! space would move every file already in use, and the guard would still be a
 //! convention. **Use one root per registration** (one `NOTELET_FILE_ROOT` for
 //! each space a client registers). It is one of the places where local state
@@ -41,7 +45,8 @@
 //!
 //! # Writing
 //!
-//! Every write to a user file (`to_file`, a marked file, a restored file)
+//! Every write to a user file (`to_file`, a marked file, a restored file, and
+//! the file of a put or an append on a path of [`crate::write_files`])
 //! goes through one helper. It writes `.notelet-tmp-<pid>-<n>` in the
 //! same directory (a fixed-length name, so it fits the file-name limit
 //! whatever the target is called; `n` from a process-wide counter, so concurrent writes to

@@ -1,6 +1,8 @@
 //! [`NoteletMcp`]: the MCP server. The tools (listed in the generated
 //! `notelet://guides/tools`), the guide resources and two transports.
-//! Every tool is one [`NoteService`] call plus serialisation. `note_get`
+//! A tool is one [`NoteService`] call plus serialisation, except that a put or
+//! an append on a path of [`crate::write_files`] calls it more than once (the
+//! write, then the reads that decide about the file). `note_get`
 //! reads the whole note, its end (`tail_lines`, `max_bytes`) or a range of
 //! lines (`first_line`, `last_line`; refused, not rounded, when outside the
 //! note); `note_list` of an empty first page also answers `nearby` (the
@@ -18,6 +20,12 @@
 //! the same type, and the `kind` names are [`crate::wire::ErrorKind`]. An
 //! `Internal` failure is logged at
 //! `error` with its cause chain and a domain error at `debug`.
+//! In local mode, a successful `note_put` or `note_append` on a path that
+//! `NOTELET_WRITE_FILES` names also carries `local_file`: `{ path, state }`,
+//! with `version` (of the body in the file) when `state` is `written` or
+//! `unchanged`, and `reason` and `message` when it is `kept` or `failed`
+//! ([`crate::write_files::LocalFile`]). The answer for any other path is
+//! unchanged.
 //!
 //! # The space and the actor of a call
 //!
@@ -54,9 +62,11 @@
 //! `note_history`, `note_dump` and `note_get` are `readOnlyHint: true`;
 //! `note_put`, `note_restore` and `note_delete` are `destructiveHint: true`
 //! and `idempotentHint: true`; `note_append` is `destructiveHint: false` and
-//! `idempotentHint: false`. In local mode `note_get` can write `to_file`, so
-//! [`NoteletMcp::router_for`] replaces its annotations there by the
-//! destructive, idempotent set.
+//! `idempotentHint: false`. `note_append` stays not destructive also where it
+//! writes a file: a file is replaced only when the note or its history has
+//! what it held, so nothing is lost ([`crate::write_files`]). In local mode
+//! `note_get` can write `to_file`, so [`NoteletMcp::router_for`] replaces its
+//! annotations there by the destructive, idempotent set.
 //!
 //! The input schemas carry what the tools accept: the fixed-value fields
 //! (`note_put.on_conflict`, `note_restore.source`, the `field` and `op` of a
@@ -143,8 +153,8 @@ use std::sync::Arc;
 
 use notelet_core::service::{FilterInput, History};
 use notelet_core::{
-    CoreError, ListHint, Listing, NoteMeta, NoteService, PrefixHint, ReadRequest, Space, SpaceId,
-    SpaceName, WriteOutcome,
+    CoreError, ListHint, Listing, NoteMeta, NoteService, Page, PrefixHint, ReadRequest, Space,
+    SpaceId, SpaceName, WriteOutcome,
 };
 use rmcp::handler::server::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -160,10 +170,11 @@ use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, RoleServer, S
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{Access, Binding, Bound};
-use crate::config::Config;
+use crate::config::{Config, Mode};
 use crate::files::{self, FileError, FileRoot};
 use crate::resources;
 use crate::wire::{ErrorBody, ErrorKind};
+use crate::write_files::{self, Entrance, LocalFile, Patterns, Startup, WriteFiles};
 
 /// The parameters that exist only in local mode. They are removed from the
 /// tool schemas of every other mode.
@@ -180,7 +191,11 @@ const LOCAL_NOTES: &[(&str, &str)] = &[
     ),
     (
         "note_put",
-        "Local mode: give exactly one of body and from_file (a path relative to the file root; UTF-8; refused while it still has notelet's conflict header lines). Locking is the same: without expected_version a put only creates. on_conflict (with from_file only) is \"fail\" (default) or \"mark\": on a Conflict, mark rewrites the file as ours (your file), base (the version you read, when expected_version was given and note_history still has it) and theirs (the current body), in git's marker form with line counts, and the error says marked=true; resolve the file, then note_restore it to a side or edit it by hand, and put again with expected_version=current_version (restoring ours and putting overwrites theirs, as git checkout --ours does). Unlike git, whole bodies are compared (no hunks), nothing is merged for you, and nothing is stored beyond the marker lines in the file.",
+        "Local mode: give exactly one of body and from_file (a path relative to the file root; UTF-8; refused while it still has notelet's conflict header lines). Locking is the same: without expected_version a put only creates. on_conflict (with from_file only) is \"fail\" (default) or \"mark\": on a Conflict, mark rewrites the file as ours (your file), base (the version you read, when expected_version was given and note_history still has it) and theirs (the current body), in git's marker form with line counts, and the error says marked=true; resolve the file, then note_restore it to a side or edit it by hand, and put again with expected_version=current_version (restoring ours and putting overwrites theirs, as git checkout --ours does). Unlike git, whole bodies are compared (no hunks), nothing is merged for you, and nothing is stored beyond the marker lines in the file. When the operator named this path in NOTELET_WRITE_FILES, the answer also has local_file {path, state, version or reason and message}: the call brought the file at the same path under the file root to the note, or says why it left the file.",
+    ),
+    (
+        "note_append",
+        "Local mode: when the operator named this path in NOTELET_WRITE_FILES, the answer also has local_file {path, state, version or reason and message}: the call brought the file at the same path under the file root to the note, or says why it left the file.",
     ),
 ];
 
@@ -193,6 +208,8 @@ const LOCAL_NOTES: &[(&str, &str)] = &[
 pub struct NoteletMcp {
     binding: Binding,
     files: Option<Arc<FileRoot>>,
+    /// The files that a put or an append writes; only in local mode.
+    writes: Option<Arc<WriteFiles>>,
     routes: ToolRouter<Self>,
 }
 
@@ -491,6 +508,14 @@ fn write_json(r: Result<WriteOutcome, CoreError>) -> Result<CallToolResult, McpE
     }
 }
 
+/// What `note_put` and `note_append` answer on a path whose file is written.
+#[derive(Debug, Serialize)]
+struct WrittenAnswer {
+    #[serde(flatten)]
+    outcome: WriteOutcome,
+    local_file: LocalFile,
+}
+
 /// A failed tool result: the [`ErrorBody`] as its one text block.
 fn error_result(body: &ErrorBody) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(body.to_text())])
@@ -597,6 +622,7 @@ impl NoteletMcp {
         Self {
             binding,
             files: None,
+            writes: None,
             routes: Self::router_for(false),
         }
     }
@@ -606,8 +632,18 @@ impl NoteletMcp {
         Self {
             binding,
             files: Some(Arc::new(root)),
+            writes: None,
             routes: Self::router_for(true),
         }
+    }
+
+    /// Also write the files of `writes` on a put or an append. Without local
+    /// mode there is no file root, and nothing changes.
+    pub fn with_write_files(mut self, writes: Arc<WriteFiles>) -> Self {
+        if self.files.is_some() {
+            self.writes = Some(writes);
+        }
+        self
     }
 
     /// The tool router of one mode (see the module doc).
@@ -815,6 +851,11 @@ impl NoteletMcp {
             },
             (None, Some(_), None) => unreachable!("refused above"),
         };
+        let writes = self.writes.as_deref().filter(|w| w.covers(&p.path));
+        let before = match writes {
+            Some(w) => Some((w, w.before_put(svc, &p.path, p.expected_version).await)),
+            None => None,
+        };
         match svc.put(&p.path, &body, p.expected_version, actor).await {
             Err(CoreError::VersionConflict {
                 expected, current, ..
@@ -823,7 +864,19 @@ impl NoteletMcp {
                 let root = root.expect("mark implies from_file implies local");
                 Ok(Self::mark_conflict(svc, root, file, &p.path, &body, expected, current).await)
             }
-            other => write_json(other),
+            Ok(outcome) => match before {
+                Some((w, before)) => {
+                    let local_file = w
+                        .after_put(svc, before, outcome.path.as_str(), &body, outcome.version)
+                        .await;
+                    ok_json(&WrittenAnswer {
+                        outcome,
+                        local_file,
+                    })
+                }
+                None => ok_json(&outcome),
+            },
+            Err(e) => Ok(core_error(e)),
         }
     }
 
@@ -871,12 +924,18 @@ impl NoteletMcp {
         ext: Extensions,
     ) -> Result<CallToolResult, McpError> {
         let bound = self.bound(&ext)?;
-        write_json(
-            bound
-                .notes()
-                .append(&p.path, &p.text, bound.actor().as_str())
-                .await,
-        )
+        let svc = bound.notes();
+        let appended = svc.append(&p.path, &p.text, bound.actor().as_str()).await;
+        match (appended, self.writes.as_deref()) {
+            (Ok(outcome), Some(w)) if w.covers(outcome.path.as_str()) => {
+                let local_file = w.after_append(svc, outcome.path.as_str()).await;
+                ok_json(&WrittenAnswer {
+                    outcome,
+                    local_file,
+                })
+            }
+            (appended, _) => write_json(appended),
+        }
     }
 
     #[tool(
@@ -1061,7 +1120,8 @@ impl NoteletMcp {
     /// deleted and created again continues its numbering, so a version names
     /// one body); then the bodies are read up to that revision.
     async fn base_of(svc: &NoteService, path: &str, version: i64) -> Option<(i64, String)> {
-        let History::Meta(metas) = svc.history(path, Some(50), false).await.ok()? else {
+        let all = Some(Page::MAX_HISTORY_LIMIT);
+        let History::Meta(metas) = svc.history(path, all, false).await.ok()? else {
             return None;
         };
         let at = metas.iter().position(|r| r.version == version)?;
@@ -1123,13 +1183,53 @@ impl ServerHandler for NoteletMcp {
 // transports
 // ---------------------------------------------------------------------------
 
+/// The files a `stdio` start writes, from `NOTELET_WRITE_FILES`
+/// ([`write_files::startup`]). The setting without a file root stops the start.
+pub(crate) fn stdio_write_files(cfg: &Config) -> anyhow::Result<Option<Patterns>> {
+    let at = Entrance {
+        mode: Mode::Stdio,
+        local: match cfg.file_root {
+            Some(_) => Ok(()),
+            None => Err("NOTELET_FILE_ROOT is not set"),
+        },
+        // one client without a credential, in one space
+        spaces: 1,
+    };
+    match write_files::startup(cfg.write_files.as_deref(), at) {
+        Startup::On(patterns) => Ok(Some(patterns)),
+        Startup::Off | Startup::Ineffective(_) => Ok(None),
+        Startup::Refused(why) => Err(anyhow::anyhow!(why)),
+    }
+}
+
+/// Whether a `serve` writes files, and for which paths.
+pub(crate) fn serve_write_files(access: &Access, cfg: &Config) -> Startup {
+    let at = Entrance {
+        mode: Mode::Serve,
+        local: local_root(cfg, access.is_authenticated()).map(|_| ()),
+        spaces: access.space_count(),
+    };
+    write_files::startup(cfg.write_files.as_deref(), at)
+}
+
 /// Serve over stdio for one local client, in the one space of `bound`. Local
-/// mode (files under `root`) is on when a root is given.
-pub async fn run_stdio(bound: Bound, root: Option<FileRoot>) -> anyhow::Result<()> {
+/// mode (files under `root`) is on when a root is given; `writes` are the paths
+/// whose file a put or an append writes.
+pub async fn run_stdio(
+    bound: Bound,
+    root: Option<FileRoot>,
+    writes: Option<Patterns>,
+) -> anyhow::Result<()> {
     use rmcp::{transport::stdio, ServiceExt};
     let binding = Binding::Fixed(bound);
     let server = match root {
-        Some(root) => NoteletMcp::local(binding, root),
+        Some(root) => match writes {
+            Some(patterns) => {
+                let writes = WriteFiles::new(root.clone(), patterns);
+                NoteletMcp::local(binding, root).with_write_files(Arc::new(writes))
+            }
+            None => NoteletMcp::local(binding, root),
+        },
         None => {
             tracing::info!("file projection off: NOTELET_FILE_ROOT is not set");
             NoteletMcp::new(binding)
@@ -1163,8 +1263,16 @@ pub(crate) fn local_root(cfg: &Config, authenticated: bool) -> Result<FileRoot, 
 /// tokens. Local mode is decided by [`local_root`]; when it is off the reason
 /// is logged once.
 pub async fn run_http(access: Access, cfg: Config) -> anyhow::Result<()> {
+    let writes = serve_write_files(&access, &cfg);
+    if let Startup::Refused(why) = &writes {
+        anyhow::bail!(why.clone());
+    }
     match local_root(&cfg, access.is_authenticated()) {
         Ok(_) => tracing::info!("file projection on"),
+        Err(why) if matches!(writes, Startup::Ineffective(_)) => {
+            let setting = write_files::SETTING;
+            tracing::info!("file projection off: {why}; {setting} has no effect");
+        }
         Err(why) => tracing::info!("file projection off: {why}"),
     }
     let router = build_router(&access, &cfg);
@@ -1190,6 +1298,13 @@ pub async fn run_http(access: Access, cfg: Config) -> anyhow::Result<()> {
 /// Split out so tests can drive it without binding a socket.
 pub(crate) fn build_router(access: &Access, cfg: &Config) -> axum::Router {
     let root = local_root(cfg, access.is_authenticated()).ok();
+    // one for all sessions: its locks order their writes
+    let writes = match (&root, serve_write_files(access, cfg)) {
+        (Some(root), Startup::On(patterns)) => {
+            Some(Arc::new(WriteFiles::new(root.clone(), patterns)))
+        }
+        _ => None,
+    };
     let ui = crate::ui::router(access.clone());
     let mut http_config = StreamableHttpServerConfig::default();
     http_config.json_response = true;
@@ -1200,9 +1315,13 @@ pub(crate) fn build_router(access: &Access, cfg: &Config) -> axum::Router {
     let binding = access.binding();
     let mcp = StreamableHttpService::new(
         move || {
-            Ok(match &root {
+            let server = match &root {
                 Some(root) => NoteletMcp::local(binding.clone(), root.clone()),
                 None => NoteletMcp::new(binding.clone()),
+            };
+            Ok(match &writes {
+                Some(writes) => server.with_write_files(Arc::clone(writes)),
+                None => server,
             })
         },
         Arc::new(LocalSessionManager::default()),
@@ -2254,6 +2373,7 @@ mod boundary_tests {
             bind: "127.0.0.1:0".parse().unwrap(),
             actor: "fallback".into(),
             file_root: None,
+            write_files: None,
         }
     }
 
@@ -2937,3 +3057,5 @@ mod boundary_tests {
 
 #[cfg(test)]
 mod file_tests;
+#[cfg(test)]
+mod write_tests;

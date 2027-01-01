@@ -23,6 +23,18 @@
 //! The core's model, its port and the MCP tools do not change: `watch` is an
 //! adapter beside `stdio`, and every write it makes is an ordinary put.
 //!
+//! # A path whose file a put also writes
+//!
+//! A path can be a target of `watch` and of `NOTELET_WRITE_FILES`
+//! ([`crate::write_files`]) at once. There is still no merge:
+//!
+//! - After a put or an append through that process, the file has the note's
+//!   body, so `watch` only records the version: no second version, no
+//!   conflict.
+//! - A file edited by hand is sent by `watch`. A put that comes first leaves
+//!   the file (`kept`), and `watch` reports the conflict; neither body is
+//!   lost.
+//!
 //! # What is sent
 //!
 //! `--include` and `--ext` are required and have no default ([`include`]).
@@ -111,7 +123,13 @@
 //!   all the time is not sent until it rests.
 //! - When the token's space changes during a round, the rest of that round can
 //!   reach the new space.
-//! - A file that is also put by hand makes whichever comes second a conflict.
+//! - A file that is also put by hand makes whichever comes second a conflict,
+//!   when the two bodies differ.
+//! - On a path whose file a put also writes: when another client writes the
+//!   note after that write and before `watch` has sent the file (about 90
+//!   seconds by default), `watch` reports a conflict although nobody edited
+//!   the file. The next put or append of that process on the path, or
+//!   `note_get` with `to_file`, resolves it.
 //! - Only secrets of a fixed shape are found.
 //! - When the process dies after a put and before the record is written, and
 //!   the file changes after that, it is reported as diverged (nothing is

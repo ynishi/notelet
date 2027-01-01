@@ -569,6 +569,7 @@ fn local_mode_needs_loopback_a_root_and_a_token() {
         bind: bind.parse().unwrap(),
         actor: "a".into(),
         file_root: root.map(Into::into),
+        write_files: None,
     };
     assert!(local_root(&cfg("127.0.0.1:1", Some("/r")), true).is_ok());
     assert!(local_root(&cfg("[::1]:1", Some("/r")), true).is_ok());
@@ -678,6 +679,7 @@ async fn the_flow_runs_through_the_remote_backend() {
         bind: "127.0.0.1:0".parse().unwrap(),
         actor: "fallback".into(),
         file_root: None,
+        write_files: None,
     };
     let router = build_router(&access, &cfg);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -21,6 +21,7 @@
 //! | `NOTELET_BIND` | `host:port` for `serve` | `127.0.0.1:8490` |
 //! | `NOTELET_ACTOR` | (same name rule as actors, checked at startup) `updated_by` for `NOTELET_TOKEN`, and for writes with no credential (`stdio`, `import`, a loopback `serve` without tokens) | `mcp` |
 //! | `NOTELET_FILE_ROOT` | an existing directory (checked by `serve`, `stdio` and `watch` only) that `to_file` / `from_file` / `note_restore` names are relative to; setting it switches on local mode for `stdio`, and for a loopback `serve` that has a token (see [`crate::files`] and [`crate::server`]). `watch` needs it: it sends the files under it (see [`crate::watch`]). It should be outside any repository checkout, since note bodies are private. Give an absolute path: the value is used as-is (`~` and `$HOME` are not expanded; a relative path is taken against the working directory of the process). Files under it do not record their space: **one root per client registration**. `service install` needs it, absolute, and writes it to the unit | none: no file access |
+//! | `NOTELET_WRITE_FILES` | note path patterns, separated by whitespace, in the form `watch --include` takes: in local mode a `note_put` or `note_append` on a matching path also writes the file of that name under the file root (see [`crate::write_files`]). Read only by `serve` and `stdio`; a pattern that is not one stops the start. `stdio` without `NOTELET_FILE_ROOT` stops the start; a `serve` that is not in local mode logs that it has no effect; a `serve` in local mode whose tokens reach more than one space stops the start (one root and one process for each space) | none: no file is written |
 //! | `XDG_STATE_HOME` | where `watch` keeps its record (see [`crate::watch::state`]). `service install` writes it to the unit when set, else the unit unsets it | `$HOME/.local/state` |
 //! | `RUST_LOG` | log filter, read in `main` (`rmcp` is held at `info`, `sqlx` at `warn`, unless named). `service install` writes it to the unit when set, else the unit unsets it | `info` |
 //!
@@ -108,6 +109,7 @@
 //! than the lifetime, and a secret with no token configured. An error names
 //! the variable and the rule, never the value.
 
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -617,6 +619,9 @@ pub struct Config {
     pub actor: String,
     /// `NOTELET_FILE_ROOT`: the directory of local mode's file names, if set.
     pub file_root: Option<PathBuf>,
+    /// `NOTELET_WRITE_FILES` as it is; `serve` and `stdio` check it
+    /// ([`crate::write_files::startup`]).
+    pub write_files: Option<OsString>,
 }
 
 impl Config {
@@ -688,6 +693,8 @@ impl Config {
 
         let file_root = resolve_file_root(std::env::var("NOTELET_FILE_ROOT").ok());
 
+        let write_files = std::env::var_os(crate::write_files::SETTING);
+
         let bind_raw = std::env::var("NOTELET_BIND").unwrap_or_else(|_| Self::DEFAULT_BIND.into());
         let bind: SocketAddr = bind_raw
             .parse()
@@ -706,6 +713,7 @@ impl Config {
                 bind,
                 actor,
                 file_root,
+                write_files,
             },
             backend,
         ))
@@ -1352,6 +1360,7 @@ mod tests {
             bind: Config::DEFAULT_BIND.parse().unwrap(),
             actor: "mcp".into(),
             file_root: root,
+            write_files: None,
         };
         assert!(cfg(None).check_file_root().is_ok());
         assert!(cfg(Some(env!("CARGO_MANIFEST_DIR").into()))

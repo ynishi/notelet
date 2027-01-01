@@ -29,7 +29,10 @@
 //! kept in agreement with it.
 //!
 //! The server itself lives in [`server`] (its local mode, which needs `NOTELET_FILE_ROOT`,
-//! adds the file projection of [`files`]); the bundled guides in
+//! adds the file projection of [`files`]); writing the file of a note that was
+//! put or appended to, for the paths of `NOTELET_WRITE_FILES`, in
+//! [`write_files`]; the path patterns it shares with `watch` in [`pattern`];
+//! the bundled guides in
 //! [`resources`]; token lookup, and the one resolution of a call to a space,
 //! an actor and a service, in [`auth`]; the operator's bulk
 //! `import` / `export` (not MCP tools) in [`transfer`]; the read-only
@@ -118,6 +121,7 @@ mod auth;
 mod config;
 mod files;
 mod local_cache;
+mod pattern;
 mod remote;
 mod render;
 mod resources;
@@ -128,6 +132,7 @@ mod ui;
 mod ui_login;
 mod watch;
 mod wire;
+mod write_files;
 
 use std::sync::Arc;
 
@@ -362,13 +367,15 @@ async fn main() -> anyhow::Result<()> {
     match cmd.unwrap_or(Cmd::Serve) {
         Cmd::Stdio => {
             cfg.check_file_root()?;
+            let writes = server::stdio_write_files(&cfg)?;
             let mut backend = backend;
             backend.read_local_cache_env()?;
             // the order of a start: the table's format was checked reading the
             // environment; what the plan needs is decided before anything connects
             let plan = backend.serve_plan(Mode::Stdio)?;
             let (bound, cache) = open_stdio(plan, &cfg.actor).await?;
-            let ran = server::run_stdio(bound, cfg.file_root.map(files::FileRoot::new)).await;
+            let root = cfg.file_root.map(files::FileRoot::new);
+            let ran = server::run_stdio(bound, root, writes).await;
             close_cache(cache).await;
             ran
         }

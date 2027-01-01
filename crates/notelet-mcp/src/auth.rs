@@ -136,7 +136,7 @@
 //! process that holds tokens of two spaces can read both (that is what holding
 //! two keys means).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use axum::{
@@ -499,6 +499,22 @@ impl Resolver {
         self.bound.len()
     }
 
+    /// How many spaces the tokens reach. The tokens of a remote store all
+    /// reach the one space the remote gave this process.
+    pub fn space_count(&self) -> usize {
+        let mut known = BTreeSet::new();
+        let mut remote = false;
+        for bound in self.bound.values() {
+            match &bound.space {
+                CurrentSpace::Known(space) => {
+                    known.insert(space.id.get());
+                }
+                CurrentSpace::Remote(_) | CurrentSpace::Cached(_) => remote = true,
+            }
+        }
+        known.len() + usize::from(remote)
+    }
+
     /// A resolver over given values, for tests that build their own spaces.
     #[cfg(test)]
     pub fn from_bound(entries: impl IntoIterator<Item = (TokenDigest, Bound)>) -> Self {
@@ -541,6 +557,14 @@ impl Access {
     /// Whether requests must present a token.
     pub fn is_authenticated(&self) -> bool {
         matches!(self, Self::Tokens { .. })
+    }
+
+    /// How many spaces the calls of this access reach.
+    pub fn space_count(&self) -> usize {
+        match self {
+            Self::Open(_) => 1,
+            Self::Tokens { resolver, .. } => resolver.space_count(),
+        }
     }
 }
 
