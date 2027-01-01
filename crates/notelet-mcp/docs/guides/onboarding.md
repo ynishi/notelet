@@ -43,7 +43,7 @@ When the operator sets `NOTELET_FILE_ROOT` (an existing directory, outside any r
 
 The operator may also run `notelet-mcp watch`, which puts chosen files under the file root to the note of the same relative path by itself (for example those matching `notes/*/drafts/*`), about 90 seconds after their last change. Do not `note_put` such a file by hand as well: whichever comes second gets a conflict. `watch` never overwrites a note that changed since it last sent the file, and never deletes one. A file it reports as a conflict is resolved as in `notelet://guides/locking`.
 
-On Linux (systemd) only, the operator may keep `watch` running as a user service (`notelet-mcp service install --name <name> -- <watch arguments>`); `notelet-mcp service status` says whether it runs and lists the files that are stopped.
+On Linux (systemd) only, the operator may keep `watch` running as a user service (`notelet-mcp service install --name <name> -- <watch arguments>`); `notelet-mcp service status` says whether it runs and lists the files that failed in the last recorded round and those that are stopped.
 
 ## Which space you are in
 

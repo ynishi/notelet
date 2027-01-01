@@ -67,6 +67,11 @@
 //! ran: a round that changes nothing is recorded once in ten minutes, and one
 //! that cannot reach the remote is not recorded. The journal has the rest.
 //!
+//! Of that round, the files that failed are told by path with the reason that
+//! was logged (as many as the record lists, then the number of the others; a
+//! record written by 0.12.0 has only the number), and the stopped files by
+//! path with why they are stopped.
+//!
 //! An error of one service or of one item does not hide the others: all are
 //! told first, and then the command fails with the errors.
 
@@ -902,7 +907,7 @@ fn last_round(service: &str, file: &Path, record: &Record, out: &mut dyn Write) 
             last.tally.created,
             last.tally.replaced,
             last.tally.adopted,
-            last.tally.failed
+            last.tally.failures.total()
         )?,
     }
     writeln!(
@@ -924,6 +929,12 @@ fn last_round(service: &str, file: &Path, record: &Record, out: &mut dyn Write) 
              (to send to that space, remove {})",
             file.display()
         )?;
+    }
+    for failure in tally.failures.listed() {
+        writeln!(out, "  failed: {} ({})", failure.path, failure.reason)?;
+    }
+    if tally.failures.unlisted() > 0 {
+        writeln!(out, "  failed, not listed: {}", tally.failures.unlisted())?;
     }
     for (path, entry) in record.sent.iter().flat_map(|sent| &sent.paths) {
         if let Entry::Stopped { why, .. } = entry {

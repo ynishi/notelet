@@ -16,13 +16,16 @@ use notelet_core::{
     SpaceId, SpaceName,
 };
 
-use super::decide::{before_read, reconcile, BeforeRead, Reconciled};
+use super::decide::{before_read, on_review, reconcile, BeforeRead, OnReview, Reconciled};
 use super::include::{Select, Verdict};
 use super::scan::{
     read_between, read_stable, round, stat_of, Ctx, Memory, Read, Refusals, RoundEnd,
 };
 use super::secret::{find_secret, SecretKind};
-use super::state::{state_dir, Conflict, Entry, Record, RecordFile, Skip, Stat, Why};
+use super::state::{
+    state_dir, Base, Conflict, Entry, Failures, Record, RecordFile, Skip, SpaceRecord, Stat, Why,
+    LISTED_FAILURES,
+};
 use super::{run, Connector, RemoteConnector, Settings, Target};
 use crate::auth::{digest, Access, Actor, Bound, CurrentSpace, Resolver};
 use crate::config::Config;
@@ -309,6 +312,27 @@ impl Fixture {
             Entry::Clean { base, .. } => base.version,
             stopped @ Entry::Stopped { .. } => panic!("stopped: {stopped:?}"),
         }
+    }
+
+    /// Record `rel`, as it is now, as held since a look at `at`, whatever
+    /// its body: what an earlier check can leave behind.
+    fn hold(&self, rel: &str, base: Option<Base>, at: DateTime<Utc>) {
+        let mut record = self.record();
+        let sent = record.sent.get_or_insert_with(|| SpaceRecord {
+            space: space(1),
+            paths: BTreeMap::new(),
+        });
+        let stat = stat_of(&std::fs::metadata(self.root.join(rel)).unwrap()).unwrap();
+        let entry = Entry::Stopped {
+            base,
+            stat,
+            why: Why::Held {
+                kind: SecretKind::PrivateKey,
+            },
+            checked_at: at,
+        };
+        sent.paths.insert(NotePath::parse(rel).unwrap(), entry);
+        RecordFile::save(self.record_file().path(), &record.encode().unwrap()).unwrap();
     }
 
     /// One round against `target`, from the record on disk.
@@ -716,6 +740,80 @@ async fn a_hand_put_is_adopted_at_the_next_look() {
     assert_eq!(f.base("docs/a.md"), 2);
 }
 
+#[test]
+fn a_look_sends_only_what_is_held_no_longer() {
+    let held = Why::Held {
+        kind: SecretKind::ApiKey,
+    };
+    assert_eq!(on_review(held, None), OnReview::Send);
+    assert_eq!(on_review(held, Some(SecretKind::ApiKey)), OnReview::Compare);
+    for conflict in [
+        Conflict::Unresolved,
+        Conflict::Diverged { version: 1 },
+        Conflict::Deleted,
+    ] {
+        assert_eq!(
+            on_review(Why::Conflict(conflict), None),
+            OnReview::Compare,
+            "{conflict}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_held_file_the_check_lets_through_is_sent_once_at_the_next_look() {
+    let f = Fixture::new("released");
+    f.write("docs/a.md", "one\n");
+    f.hold("docs/a.md", None, later(0));
+    f.round(later(9)).await;
+    assert_eq!(f.repo.calls(), (0, 0, 0), "not looked at again yet");
+
+    let target = MemoryTarget::new(f.repo.clone(), 1);
+    let (_, out) = f.round_on(&target, later(10), true).await;
+    assert!(out.contains("create docs/a.md"), "{out}");
+    assert_eq!(f.repo.puts(), 0, "a dry run puts nothing");
+
+    f.round(later(10)).await;
+    assert_eq!(f.repo.puts(), 1);
+    assert_eq!(f.body("docs/a.md").await, "one\n");
+    assert_eq!(f.base("docs/a.md"), 1);
+
+    f.round(later(21)).await;
+    assert_eq!(f.repo.puts(), 1, "sent once");
+}
+
+#[tokio::test]
+async fn a_held_file_that_is_let_through_replaces_the_version_of_its_base() {
+    let f = Fixture::new("released-base");
+    f.write("docs/a.md", "one\n");
+    f.round(later(0)).await;
+    let Entry::Clean { base, .. } = f.entry("docs/a.md") else {
+        panic!("not clean");
+    };
+    f.write("docs/a.md", "two\n");
+    f.hold("docs/a.md", Some(base), later(1));
+    f.round(later(11)).await;
+    assert_eq!((f.repo.puts(), f.base("docs/a.md")), (2, 2));
+    assert_eq!(f.body("docs/a.md").await, "two\n");
+}
+
+#[tokio::test]
+async fn a_held_file_that_still_holds_a_secret_is_sent_at_no_look() {
+    let f = Fixture::new("still-held");
+    let key = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+    f.write("docs/a.md", &format!("{key}\n"));
+    for minutes in [0, 11, 22, 33] {
+        f.round(later(minutes)).await;
+    }
+    assert_eq!(f.repo.puts(), 0);
+    assert_eq!(
+        f.why("docs/a.md"),
+        Why::Held {
+            kind: SecretKind::PrivateKey
+        }
+    );
+}
+
 #[tokio::test]
 async fn a_dry_run_reads_the_note_where_the_record_has_a_base() {
     let f = Fixture::new("foresee");
@@ -750,7 +848,7 @@ async fn a_file_the_remote_refuses_is_not_sent_again_until_it_changes_or_rests()
     let f = Fixture::new("refused");
     f.write("docs/a.md", "one\n");
     f.repo.refuse(Some("docs/a.md"));
-    let failed = || f.record().last.unwrap().tally.failed;
+    let failed = || f.record().last.unwrap().tally.failures.total();
 
     f.round(later(0)).await;
     assert_eq!((f.repo.puts(), failed()), (1, 1));
@@ -865,6 +963,51 @@ fn each_shape_of_secret_is_found() {
 }
 
 #[test]
+fn a_private_key_is_told_by_the_whole_marker_that_opens_it() {
+    let dashes = "-".repeat(5);
+    let marker = |label: &str| format!("{dashes}BEGIN {label}{dashes}");
+    let private = marker(&["PRIVATE", " KEY"].concat());
+    let held = [
+        private.clone(),
+        marker(&["RSA PRIVATE", " KEY"].concat()),
+        marker(&["EC PRIVATE", " KEY"].concat()),
+        marker(&["OPENSSH PRIVATE", " KEY"].concat()),
+        marker(&["ENCRYPTED PRIVATE", " KEY"].concat()),
+        marker(&["PGP PRIVATE", " KEY BLOCK"].concat()),
+        // a word of the label may hold digits
+        marker(&["X25519 PRIVATE", " KEY"].concat()),
+        format!("  key: \"{private}\""),
+        // one line, with `\n` as two characters
+        format!("{private}\\nAAAA\\n"),
+        format!("{} {private}", marker("CERTIFICATE")),
+    ];
+    for sample in held {
+        assert_eq!(
+            find_secret(&sample),
+            Some(SecretKind::PrivateKey),
+            "{sample}"
+        );
+    }
+    let unclosed = format!("{dashes}BEGIN {}", ["PRIVATE", " KEY"].concat());
+    let plain = [
+        // a pattern with other characters where the label is
+        marker(&["[A-Z ]*PRIVATE", " KEY"].concat()),
+        // no five dashes at once after the label
+        unclosed.clone(),
+        format!("{unclosed} and later {dashes}"),
+        // `PRIVATE KEY` as the end of another word
+        marker(&["XPRIVATE", " KEY"].concat()),
+        "a PRIVATE KEY is kept out of notes".to_string(),
+        marker("PUBLIC KEY"),
+        marker("RSA PUBLIC KEY"),
+        marker("CERTIFICATE"),
+    ];
+    for sample in plain {
+        assert_eq!(find_secret(&sample), None, "{sample}");
+    }
+}
+
+#[test]
 fn a_url_password_is_held_unless_its_host_is_loopback() {
     let url = |host: &str| ["postgres:", "//user:pw", "@", host, "/db"].concat();
     for sent in [
@@ -945,7 +1088,7 @@ async fn nothing_deeper_than_the_patterns_is_read() {
     f.round(later(0)).await;
     std::fs::set_permissions(&deep, std::fs::Permissions::from_mode(0o700)).unwrap();
     let tally = f.record().last.unwrap().tally;
-    assert_eq!((tally.created, tally.failed), (1, 0));
+    assert_eq!((tally.created, tally.failures.total()), (1, 0));
 }
 
 #[cfg(unix)]
@@ -960,6 +1103,7 @@ async fn what_is_left_out_is_counted_by_reason_and_not_sent() {
     std::fs::write(f.root.join("docs/bin.md"), [0xff, 0xfe, b'\n']).unwrap();
     f.touch("docs/bin.md");
     f.write("docs/a b.md", "one\n");
+    f.write("docs/nul.md", "one\0two\n");
     f.round(later(0)).await;
 
     assert_eq!(f.repo.puts(), 0);
@@ -969,11 +1113,12 @@ async fn what_is_left_out_is_counted_by_reason_and_not_sent() {
         Skip::Symlink,
         Skip::TooLarge,
         Skip::NotUtf8,
+        Skip::Nul,
         Skip::BadName,
     ];
     let once_each: BTreeMap<Skip, u64> = reasons.map(|why| (why, 1)).into();
     assert_eq!(tally.skipped, once_each);
-    assert_eq!(tally.failed, 0);
+    assert_eq!(tally.failures.total(), 0);
 }
 
 #[cfg(unix)]
@@ -994,7 +1139,121 @@ async fn a_directory_that_cannot_be_read_is_failed() {
         return;
     }
     assert_eq!(f.repo.puts(), 0);
-    assert_eq!(f.record().last.unwrap().tally.failed, 1);
+    let failures = f.record().last.unwrap().tally.failures;
+    assert_eq!(failures.total(), 1);
+    assert_eq!(failures.listed()[0].path, "docs");
+}
+
+// --- what failed ------------------------------------------------------------
+
+#[cfg(unix)]
+#[tokio::test]
+async fn what_cannot_be_read_is_listed_by_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("locked-order");
+    // made neither in the order of their names nor in the reverse of it
+    let names = ["c", "h", "a", "f", "b", "g", "d", "e"];
+    let dirs = names.map(|name| f.root.join("docs").join(name));
+    let mode = |mode| {
+        for dir in &dirs {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    for dir in &dirs {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    mode(0o000);
+    // a privileged user reads them all the same: nothing to check then
+    let privileged = std::fs::read_dir(&dirs[0]).is_ok();
+    if !privileged {
+        let mut settings = f.settings(true);
+        settings.ctx.select = Select::parse(&["docs/*/*".into()], &["md".into()]).unwrap();
+        let (_tx, stop) = tokio::sync::watch::channel(false);
+        run(settings, &f.repo, stop, &mut Vec::new()).await.unwrap();
+    }
+    mode(0o700);
+    if privileged {
+        return;
+    }
+    let failures = f.record().last.unwrap().tally.failures;
+    let listed: Vec<&str> = failures
+        .listed()
+        .iter()
+        .map(|failure| failure.path.as_str())
+        .collect();
+    let sorted = ["a", "b", "c", "d", "e", "f", "g", "h"].map(|name| format!("docs/{name}"));
+    assert_eq!(listed, sorted);
+}
+
+#[tokio::test]
+async fn what_failed_is_recorded_by_path_with_its_reason() {
+    let f = Fixture::new("listed");
+    f.write("docs/a.md", "one\n");
+    f.repo.refuse(Some("docs/a.md"));
+    let listed = || f.record().last.unwrap().tally.failures.listed().to_vec();
+
+    f.round(later(0)).await;
+    let first = listed();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].path, "docs/a.md");
+    assert!(first[0].reason.contains("refused"), "{first:?}");
+
+    // held back: not sent, and still named with the same reason
+    f.round(later(1)).await;
+    assert_eq!(f.repo.puts(), 1);
+    assert_eq!(listed(), first);
+
+    // sent again once rested, and refused again
+    f.round(later(11)).await;
+    assert_eq!(f.repo.puts(), 2);
+    assert_eq!(listed(), first);
+}
+
+#[test]
+fn failures_beyond_the_listed_ones_are_counted() {
+    let mut failures = Failures::default();
+    for n in 0..LISTED_FAILURES + 3 {
+        failures.push(&format!("docs/{n}.md"), "down");
+    }
+    assert_eq!(failures.listed().len(), LISTED_FAILURES);
+    assert_eq!(failures.unlisted(), 3);
+    assert_eq!(failures.total(), 103);
+}
+
+#[test]
+fn a_record_written_by_0_12_0_is_read_with_its_states_and_numbers() {
+    let f = Fixture::new("record-0-12");
+    let old = concat!(
+        r#"{"format":1,"space":{"id":1,"name":"alpha"},"paths":{"#,
+        r#""docs/a.md":{"state":"clean","base":{"version":3,"hash":"00"},"#,
+        r#""stat":{"modified_ns":1,"changed_ns":2,"size":3}},"#,
+        r#""docs/b.md":{"state":"stopped","base":null,"#,
+        r#""stat":{"modified_ns":4,"changed_ns":5,"size":6},"#,
+        r#""why":{"kind":"held","secret":"github_token"},"#,
+        r#""checked_at":"2027-01-01T00:00:00Z"}},"#,
+        r#""last_round":{"at":"2027-01-01T00:00:00Z","created":1,"replaced":2,"#,
+        r#""adopted":0,"skipped":{"not_utf8":4},"failed":2,"space_changed":false}}"#
+    );
+    std::fs::write(f.record_file().path(), old).unwrap();
+
+    let record = f.record();
+    assert_eq!(f.base("docs/a.md"), 3);
+    assert_eq!(
+        f.why("docs/b.md"),
+        Why::Held {
+            kind: SecretKind::GithubToken
+        }
+    );
+    let tally = record.last.clone().unwrap().tally;
+    assert_eq!((tally.created, tally.replaced), (1, 2));
+    assert_eq!(tally.skipped, BTreeMap::from([(Skip::NotUtf8, 4)]));
+    assert!(tally.failures.listed().is_empty());
+    assert_eq!(tally.failures.unlisted(), 2);
+    assert_eq!(tally.failures.total(), 2);
+
+    // and what this build writes of it reads back the same
+    RecordFile::save(f.record_file().path(), &record.encode().unwrap()).unwrap();
+    assert_eq!(f.record(), record);
 }
 
 // --- the record in time -----------------------------------------------------

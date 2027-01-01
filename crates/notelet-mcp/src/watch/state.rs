@@ -16,6 +16,13 @@
 //! cannot be read, has another format, or has paths without the space they
 //! were sent to, is an error and is left as it is: reading it as empty would
 //! send every file again, and recreate notes that were deleted on purpose.
+//!
+//! The last round names what failed in it: path and reason for the first
+//! [`LISTED_FAILURES`], and the number of the rest ([`Failures`]). The format
+//! is still 1: a record without that list, as 0.12.0 wrote it, is read as a
+//! number of failures of which none is listed. The other way does not always
+//! hold: a record whose `skipped` counts `nul` cannot be read by 0.12.0, which
+//! stops with an error.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -115,6 +122,8 @@ pub enum Skip {
     /// Over `--max-bytes`.
     TooLarge,
     NotUtf8,
+    /// The body holds a NUL character, which the store does not take.
+    Nul,
     /// The relative path is not a note path.
     BadName,
 }
@@ -126,8 +135,69 @@ impl std::fmt::Display for Skip {
             Self::Symlink => "symlink",
             Self::TooLarge => "too large",
             Self::NotUtf8 => "not UTF-8",
+            Self::Nul => "NUL character",
             Self::BadName => "not a note path",
         })
+    }
+}
+
+/// How many failures of a round are listed.
+pub const LISTED_FAILURES: usize = 100;
+
+/// A path that could not be read or sent in a round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// Relative to the file root; `.` is the root itself.
+    pub path: String,
+    /// The reason as it was logged.
+    pub reason: String,
+}
+
+/// What failed in a round: the first [`LISTED_FAILURES`], and how many more.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Failures {
+    listed: Vec<Failure>,
+    unlisted: u64,
+}
+
+impl Failures {
+    /// Count a failure, and list it while there is room.
+    pub fn push(&mut self, path: &str, reason: &str) {
+        if self.listed.len() < LISTED_FAILURES {
+            self.listed.push(Failure {
+                path: path.to_string(),
+                reason: reason.to_string(),
+            });
+        } else {
+            self.unlisted += 1;
+        }
+    }
+
+    /// The failures that are named, in the order they were counted.
+    pub fn listed(&self) -> &[Failure] {
+        &self.listed
+    }
+
+    /// How many failed and are not [`listed`](Self::listed).
+    pub fn unlisted(&self) -> u64 {
+        self.unlisted
+    }
+
+    /// How many failed, listed or not.
+    pub fn total(&self) -> u64 {
+        u64::try_from(self.listed.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(self.unlisted)
+    }
+
+    /// As a record holds it: `listed`, out of `total` failures.
+    fn recorded(listed: impl IntoIterator<Item = Failure>, total: u64) -> Self {
+        let mut failures = Self::default();
+        for failure in listed {
+            failures.push(&failure.path, &failure.reason);
+        }
+        failures.unlisted += total.saturating_sub(failures.total());
+        failures
     }
 }
 
@@ -138,7 +208,7 @@ pub struct Tally {
     pub replaced: u64,
     pub adopted: u64,
     pub skipped: BTreeMap<Skip, u64>,
-    pub failed: u64,
+    pub failures: Failures,
     /// The remote was in another space than the record, so nothing was sent.
     pub space_changed: bool,
 }
@@ -209,8 +279,18 @@ struct LastRoundWire {
     replaced: u64,
     adopted: u64,
     skipped: BTreeMap<SkipWire, u64>,
+    /// All that failed, listed in `failures` or not.
     failed: u64,
+    /// Not in a record of 0.12.0.
+    #[serde(default)]
+    failures: Vec<FailureWire>,
     space_changed: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FailureWire {
+    path: String,
+    reason: String,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -220,6 +300,7 @@ enum SkipWire {
     Symlink,
     TooLarge,
     NotUtf8,
+    Nul,
     BadName,
 }
 
@@ -230,6 +311,7 @@ impl From<Skip> for SkipWire {
             Skip::Symlink => Self::Symlink,
             Skip::TooLarge => Self::TooLarge,
             Skip::NotUtf8 => Self::NotUtf8,
+            Skip::Nul => Self::Nul,
             Skip::BadName => Self::BadName,
         }
     }
@@ -242,6 +324,7 @@ impl From<SkipWire> for Skip {
             SkipWire::Symlink => Self::Symlink,
             SkipWire::TooLarge => Self::TooLarge,
             SkipWire::NotUtf8 => Self::NotUtf8,
+            SkipWire::Nul => Self::Nul,
             SkipWire::BadName => Self::BadName,
         }
     }
@@ -260,7 +343,17 @@ impl From<&LastRound> for LastRoundWire {
                 .iter()
                 .map(|(why, n)| (SkipWire::from(*why), *n))
                 .collect(),
-            failed: l.tally.failed,
+            failed: l.tally.failures.total(),
+            failures: l
+                .tally
+                .failures
+                .listed()
+                .iter()
+                .map(|f| FailureWire {
+                    path: f.path.clone(),
+                    reason: f.reason.clone(),
+                })
+                .collect(),
             space_changed: l.tally.space_changed,
         }
     }
@@ -279,7 +372,13 @@ impl From<LastRoundWire> for LastRound {
                     .into_iter()
                     .map(|(why, n)| (Skip::from(why), n))
                     .collect(),
-                failed: l.failed,
+                failures: Failures::recorded(
+                    l.failures.into_iter().map(|f| Failure {
+                        path: f.path,
+                        reason: f.reason,
+                    }),
+                    l.failed,
+                ),
                 space_changed: l.space_changed,
             },
         }

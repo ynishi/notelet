@@ -29,8 +29,9 @@
 //! Nothing deeper than the deepest pattern is read. The note path of a file is
 //! its path relative to `NOTELET_FILE_ROOT`. A matching file is left out, and
 //! counted, when it is hidden (or under a hidden directory), a symlink (links
-//! to directories are not followed either), over `--max-bytes`, not UTF-8, or
-//! its relative path is not a note path. What cannot be read counts as
+//! to directories are not followed either), over `--max-bytes`, not UTF-8,
+//! holds a NUL character (the store does not take one, so it is never sent),
+//! or its relative path is not a note path. What cannot be read counts as
 //! `failed` and is not taken for absent; what is gone by the time it is looked
 //! at is simply not there (the file root excepted).
 //!
@@ -68,10 +69,18 @@
 //! or ten minutes pass. That is kept in the memory of the process, not in the
 //! record.
 //!
+//! The record of a round names what failed in it, each path with the reason
+//! that was logged ([`state::Failures`]); `service status` shows them.
+//!
 //! A stopped file (conflict or held) is looked at again when its stat changes,
-//! from step 1, and otherwise ten minutes after the last look, when the note
-//! is only compared with it: **nothing is sent** then, and a note that has the
-//! file's body (someone put it by hand) is adopted. A conflict is resolved
+//! from step 1, and otherwise ten minutes after the last look
+//! ([`decide::on_review`]). For a conflict the note is only compared with the
+//! file: **nothing is sent**, and a note that has the file's body (someone put
+//! it by hand) is adopted. A held file is first checked again as in step 5, by
+//! the build that runs now. While a secret is still found it is treated like a
+//! conflict. Once none is found, what held it is gone and it is sent as in
+//! step 6, from the base it had before it stopped: a file that an earlier check
+//! held by mistake goes in without anyone touching it. A conflict is resolved
 //! with what is already there: `note_put { from_file, expected_version,
 //! on_conflict: "mark" }` and `note_restore`.
 //!
