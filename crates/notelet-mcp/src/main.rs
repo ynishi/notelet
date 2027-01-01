@@ -5,6 +5,9 @@
 //! notelet-mcp stdio     # the same server over stdin/stdout, for local clients
 //! notelet-mcp migrate   # apply migrations and exit
 //! notelet-mcp watch --include <pattern>... --ext <list>  # send files under the file root to a remote
+//! notelet-mcp service install --name <name> -- <watch arguments>  # watch as a systemd user service (Linux)
+//! notelet-mcp service status [--name <name>]
+//! notelet-mcp service uninstall --name <name>
 //! notelet-mcp import <dir> --space <name> [--prefix <p>] [--dry-run]   # file tree -> notes (operator)
 //! notelet-mcp export <dir> --space <name> [--prefix <p>]               # notes -> file tree (operator)
 //! notelet-mcp space list                                # the spaces and their ids (operator)
@@ -36,7 +39,9 @@
 //! [`ui_login`]; the wire vocabulary shared by the server and the remote
 //! adapter (the body of a failed tool result, and the names of the
 //! validation reasons) in [`wire`]; `watch`, which puts the files under the
-//! file root to their notes as they change, in [`watch`].
+//! file root to their notes as they change, in [`watch`]; `service`, which
+//! registers a `watch` as a systemd user service and reports on it (Linux
+//! only, and it opens no store), in [`service`].
 //!
 //! ## Spaces
 //!
@@ -117,6 +122,7 @@ mod remote;
 mod render;
 mod resources;
 mod server;
+mod service;
 mod transfer;
 mod ui;
 mod ui_login;
@@ -160,6 +166,11 @@ enum Cmd {
     /// Put the files under NOTELET_FILE_ROOT to a remote notelet as they
     /// change.
     Watch(watch::WatchArgs),
+    /// Run `watch` as a systemd user service (Linux only).
+    Service {
+        #[command(subcommand)]
+        cmd: service::ServiceCmd,
+    },
     /// Import every regular file under DIR as a note of one space (operator bulk load).
     Import {
         /// Directory to walk recursively.
@@ -340,9 +351,15 @@ async fn main() -> anyhow::Result<()> {
             return Err(refusal);
         }
     }
+    // `service` opens no store: it must answer in a shell that has no
+    // configuration of one, and reads what it needs itself
+    let cmd = match cli.cmd {
+        Some(Cmd::Service { cmd }) => return service::command(cmd).await,
+        cmd => cmd,
+    };
     let (cfg, backend) = Config::from_env()?;
 
-    match cli.cmd.unwrap_or(Cmd::Serve) {
+    match cmd.unwrap_or(Cmd::Serve) {
         Cmd::Stdio => {
             cfg.check_file_root()?;
             let mut backend = backend;
@@ -402,6 +419,7 @@ async fn main() -> anyhow::Result<()> {
             .await
         }
         Cmd::Token { .. } => unreachable!("handled before the database is opened"),
+        Cmd::Service { .. } => anyhow::bail!("`service` is handled before a store is configured"),
     }
 }
 

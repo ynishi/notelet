@@ -137,10 +137,10 @@ pub struct WatchArgs {
     /// Which files, as a path pattern relative to NOTELET_FILE_ROOT; `*`
     /// matches inside one segment. Give it once per pattern.
     #[arg(long, required = true)]
-    include: Vec<String>,
+    pub(crate) include: Vec<String>,
     /// The extensions to send, separated by `,` (case does not matter).
     #[arg(long, required = true, value_delimiter = ',')]
-    ext: Vec<String>,
+    pub(crate) ext: Vec<String>,
     /// Leave out files larger than this.
     #[arg(long, default_value_t = 262_144)]
     max_bytes: u64,
@@ -152,10 +152,10 @@ pub struct WatchArgs {
     settle: u64,
     /// Run one round and exit.
     #[arg(long)]
-    once: bool,
+    pub(crate) once: bool,
     /// Print what one round would do, and write nothing.
     #[arg(long)]
-    dry_run: bool,
+    pub(crate) dry_run: bool,
 }
 
 /// The store of a connected `watch`.

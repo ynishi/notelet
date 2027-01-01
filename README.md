@@ -73,6 +73,7 @@ notelet-mcp serve                               # streamable HTTP at /mcp, /heal
 notelet-mcp stdio                               # one local client over stdin/stdout
 notelet-mcp migrate                             # apply migrations and exit
 notelet-mcp watch --include 'notes/*/drafts/*' --ext md  # put files under NOTELET_FILE_ROOT to a remote, see "Watching the file root"
+notelet-mcp service install --name notes -- --include 'notes/*/drafts/*' --ext md  # watch as a systemd user service (Linux only)
 notelet-mcp space list                          # operator commands for spaces, see "Spaces" below
 notelet-mcp import ./notes --space alpha --prefix projects/x  # file tree -> notes (--dry-run to preview)
 notelet-mcp export ./backup --space alpha       # notes -> file tree
@@ -145,6 +146,21 @@ notelet-mcp watch --include 'notes/*/drafts/*' --ext md,txt             # every 
 - What was sent is recorded in `$XDG_STATE_HOME/notelet/<key>/watch.json` (else `$HOME/.local/state`), with the remote's space: if the token reaches another space, nothing is sent until you remove that file. The record holds versions and hashes, no bodies.
 
 The rules are in the module doc of `watch`.
+
+#### Running `watch` as a service
+
+**Linux (systemd) only**; elsewhere run `notelet-mcp watch` in the foreground. With the environment of the example above (the token in a file):
+
+```sh
+notelet-mcp service install --name notes -- --include 'notes/*/drafts/*' --ext md,txt
+notelet-mcp service status                          # every service; --name for one
+notelet-mcp service uninstall --name notes          # notes and the record stay
+```
+
+- `install` writes `notelet-watch-<name>.service` to `$XDG_CONFIG_HOME/systemd/user/` (else `$HOME/.config/systemd/user/`), enables it and (re)starts it; run it again after a change. `--print` (also on `uninstall`) shows the file and the commands and does nothing. Logs are in the journal.
+- The unit holds the path of the binary, the arguments after `--`, `NOTELET_REMOTE_URL`, `NOTELET_REMOTE_TOKEN_FILE`, `NOTELET_FILE_ROOT`, and `XDG_STATE_HOME` and `RUST_LOG` when set. Those of these that are not set, and always `DATABASE_URL`, `NOTELET_DATABASE_URL`, `NOTELET_REMOTE_TOKEN` and `NOTELET_SPACE`, are unset for the service. No secret is written: a token given only as `NOTELET_REMOTE_TOKEN` and a URL with a user name or password are refused.
+- `install` also refuses what would not work: a missing `NOTELET_REMOTE_URL` or `NOTELET_FILE_ROOT`, a URL that is not `http(s)` or has no host, a relative root or token file, `--once` or `--dry-run`, `--include` or `--ext` that `watch` would refuse, a path of the binary with `$`, and a value that is not UTF-8 or has a control character.
+- `status` says whether the service runs, whether the unit matches (or the binary differs, or it was edited by hand), and what the last round did, with the files that are stopped. It reads the values from the unit, not from your shell. The last round is the last one recorded: an unchanged round is recorded once in ten minutes, and one that cannot reach the remote is not (see `journalctl --user -u notelet-watch-<name>.service`).
 
 Logs go to stderr (`stdout` is the protocol in `stdio` mode). `RUST_LOG` selects the level (default `info`). `rmcp` is held at `info` and `sqlx` at `warn` unless `RUST_LOG` names them, because rmcp's `debug` output includes whole requests and results.
 
