@@ -18,7 +18,8 @@ notelet is developed in the open from the first commit. This file says what that
 | action | who |
 |---|---|
 | edit files, run tests, commit on a branch | agent or human |
-| push, open or merge a pull request, tag a release, deploy | human |
+| push a topic branch, open or merge its pull request | human, or an agent the maintainer has told to do so for the task |
+| tag a release, deploy | human |
 | add a dependency | discussed in an issue first |
 
 ## Where state lives
