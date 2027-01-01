@@ -68,12 +68,13 @@ export NOTELET_TOKENS_FILE=~/.notelet/tokens    # one token per client (below); 
 export NOTELET_SPACE=alpha                      # database only: the space when there are no per-token spaces (stdio, loopback serve without tokens, the single NOTELET_TOKEN); required there, there is no default space
 export NOTELET_BIND=127.0.0.1:8490              # default; non-loopback requires a token
 export NOTELET_FILE_ROOT=/path/to/work          # an existing directory, as an absolute path (notelet does not expand `~` or `$HOME`), outside any repository checkout: switches on local mode (to_file / from_file / note_restore) for stdio, and for a loopback serve with a token; unset = no file access
+export NOTELET_WRITE_FILES='notes/*/drafts/* lists/*'  # local mode only: note paths whose file a put or append also writes, see "Writing the file of a note"; unset = none
 export RUST_LOG=info                            # log level; default info
 notelet-mcp serve                               # streamable HTTP at /mcp, /healthz open
 notelet-mcp stdio                               # one local client over stdin/stdout
 notelet-mcp migrate                             # apply migrations and exit
-notelet-mcp watch --include 'notes/*/drafts/*' --ext md  # put files under NOTELET_FILE_ROOT to a remote, see "Watching the file root"
-notelet-mcp service install --name notes -- --include 'notes/*/drafts/*' --ext md  # watch as a systemd user service (Linux only)
+notelet-mcp watch --include 'runs/*/logs/*' --ext log,txt  # put files under NOTELET_FILE_ROOT to a remote, see "Watching the file root"
+notelet-mcp service install --name notes -- --include 'runs/*/logs/*' --ext log,txt  # watch as a systemd user service (Linux only)
 notelet-mcp space list                          # operator commands for spaces, see "Spaces" below
 notelet-mcp import ./notes --space alpha --prefix projects/x  # file tree -> notes (--dry-run to preview)
 notelet-mcp export ./backup --space alpha       # notes -> file tree
@@ -127,6 +128,18 @@ notelet-mcp stdio
 - **Start** does not wait for the remote: with a snapshot on disk, reads are answered from it at once and the copy refills in the background; without one, reads go to the remote until the first fill. A call that needs the remote while it is not connected (a read before the first fill, `note_history`, a write) connects first, sharing the attempt with the background task, so it waits for that connect (30 seconds at most) rather than failing at once. One lost call fails only that call, as without the cache. While the remote is unreachable the background task retries with a back-off (30 s doubling to 5 minutes) that never delays a call, reads of a filled copy keep working with the last synced state, and writes fail.
 - **On disk**: `$XDG_CACHE_HOME/notelet/<key>/` (else `$HOME/.cache/notelet/<key>/`, on macOS `~/Library/Caches/notelet/<key>/`), where `<key>` is the first 16 hex digits of a sha256 over the remote URL and the digest of the remote token, so the host name is not in the path and the same URL with another token is another directory. The snapshot records the space. The cache checks it at every connect and at the start of every poll pass, and drops the copy and the snapshot and refills when the remote reports another. A token is not moved between spaces, issue a new one: after the remote restarts with the token in another space, until the first check, reads from the copy and `space_current` may still show the old space (`local_cache` crate doc, "The space"). Directories written by 0.8 are orphaned after the upgrade (the first start re-reads from the remote); they still hold note bodies, so delete them by hand. The directory is created `0700` and its files `0600` (an existing one is tightened). One process holds a lock on `<dir>/lock` and writes `notes.json` (at most every 30 s, after a change); the others read it once at start and keep their copy in memory. A final write happens when `stdio` ends at stdin EOF; on a signal up to 30 seconds of changes are not written, which loses nothing (the writes are on the remote) and the next start's relist repairs it. Delete the directory to start over.
 
+#### Writing the file of a note
+
+In local mode, `NOTELET_WRITE_FILES` names the note paths whose file under the file root is kept at the note: `note_put` and `note_append` on such a path also write it. The patterns are separated by spaces and have the form of `watch --include` (`*` stays inside one segment; no `**`, `?` or `[...]`).
+
+- **Which comes first.** On these paths the note comes first and the file is a copy: it is written after the store accepted the body, and failing to write it does not fail the put. On a path that `watch` sends, the file comes first. There is no merge either way. Give the two settings different paths (`watch` those a program writes to disk): a path in both is written from two sides and gets conflicts easily.
+- **A file is replaced only when nothing is lost by it.** One edited by hand stays as it is.
+- **Only writes of this process reach the file.** Those of other clients, or over HTTP to the remote directly, do not.
+- **`local_file` in the answer** says what happened: `state` is `written` or `unchanged` (with the `version` in the file), or `kept` or `failed` (with a `reason` and a `message` saying what to do next). Other paths answer as before.
+- `stdio` without `NOTELET_FILE_ROOT` does not start with it set. A `serve` in local mode whose tokens reach more than one space does not start either, since a file does not record a space: run one process and one file root per space. A `serve` that is not in local mode logs that the setting has no effect.
+
+The rules are in the module doc of `write_files`.
+
 #### Watching the file root
 
 A file written to disk is not a note until someone puts it. `watch` does that: it looks at chosen files under `NOTELET_FILE_ROOT` and puts those that changed to the note of the same relative path on the remote.
@@ -135,8 +148,8 @@ A file written to disk is not a note until someone puts it. `watch` does that: i
 export NOTELET_REMOTE_URL=https://<host>/mcp
 export NOTELET_REMOTE_TOKEN_FILE=~/.notelet/token
 export NOTELET_FILE_ROOT=/path/to/work
-notelet-mcp watch --include 'notes/*/drafts/*' --ext md,txt --dry-run   # what one round would do
-notelet-mcp watch --include 'notes/*/drafts/*' --ext md,txt             # every 30 s; --once for one round
+notelet-mcp watch --include 'runs/*/logs/*' --ext log,txt --dry-run   # what one round would do
+notelet-mcp watch --include 'runs/*/logs/*' --ext log,txt             # every 30 s; --once for one round
 ```
 
 - `--include` (once per pattern) and `--ext` are required. `*` matches inside one path segment; there is no `**`, and nothing deeper than the deepest pattern is read. Hidden files, symlinks, files over `--max-bytes` (262144), non-UTF-8 files, files that hold a NUL character and names that are no note path are left out and counted.
@@ -152,7 +165,7 @@ The rules are in the module doc of `watch`.
 **Linux (systemd) only**; elsewhere run `notelet-mcp watch` in the foreground. With the environment of the example above (the token in a file):
 
 ```sh
-notelet-mcp service install --name notes -- --include 'notes/*/drafts/*' --ext md,txt
+notelet-mcp service install --name notes -- --include 'runs/*/logs/*' --ext log,txt
 notelet-mcp service status                          # every service; --name for one
 notelet-mcp service uninstall --name notes          # notes and the record stay
 ```

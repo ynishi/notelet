@@ -2276,6 +2276,7 @@ mod tests {
                     bind: "127.0.0.1:0".parse().unwrap(),
                     actor: "fallback".into(),
                     file_root: None,
+                    write_files: None,
                 };
                 crate::server::build_router(
                     &Access::Tokens {

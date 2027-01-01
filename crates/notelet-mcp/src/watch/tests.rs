@@ -29,7 +29,8 @@ use super::state::{
 use super::{run, Connector, RemoteConnector, Settings, Target};
 use crate::auth::{digest, Access, Actor, Bound, CurrentSpace, Resolver};
 use crate::config::Config;
-use crate::files::{scratch, Marked};
+use crate::files::{scratch, FileRoot, Marked};
+use crate::write_files::{Patterns, WriteFiles};
 
 const NEVER: usize = usize::MAX;
 
@@ -740,6 +741,48 @@ async fn a_hand_put_is_adopted_at_the_next_look() {
     assert_eq!(f.base("docs/a.md"), 2);
 }
 
+/// Put `body` to `path` and write its file, as `note_put` does on a path of
+/// `NOTELET_WRITE_FILES`.
+async fn put_and_write(f: &Fixture, writes: &WriteFiles, body: &str, expected: Option<i64>) {
+    let path = "docs/a.md";
+    let before = writes.before_put(&f.notes, path, expected).await;
+    let put = f.notes.put(path, body, expected, "t").await.unwrap();
+    writes
+        .after_put(&f.notes, before, path, body, put.version)
+        .await;
+}
+
+#[tokio::test]
+async fn a_path_that_is_also_written_by_a_put_gets_no_second_version_and_no_conflict() {
+    let f = Fixture::new("write-files");
+    let writes = WriteFiles::new(
+        FileRoot::new(f.root.clone()),
+        Patterns::parse("docs/*").unwrap().unwrap(),
+    );
+    put_and_write(&f, &writes, "one\n", None).await;
+    f.round(later(0)).await;
+    assert_eq!(f.base("docs/a.md"), 1);
+    put_and_write(&f, &writes, "two\n", Some(1)).await;
+    f.round(later(1)).await;
+    assert_eq!(f.base("docs/a.md"), 2);
+    assert_eq!(f.notes.get("docs/a.md").await.unwrap().version, 2);
+
+    // another client writes between our write and the round
+    put_and_write(&f, &writes, "three\n", Some(2)).await;
+    f.notes
+        .put("docs/a.md", "theirs\n", Some(3), "other")
+        .await
+        .unwrap();
+    f.round(later(2)).await;
+    assert!(matches!(f.why("docs/a.md"), Why::Conflict(_)));
+    // the next put brings the file to the note, and the look adopts it
+    put_and_write(&f, &writes, "five\n", Some(4)).await;
+    assert_eq!(f.body("docs/a.md").await, "five\n");
+    f.round(later(3)).await;
+    assert_eq!(f.base("docs/a.md"), 5);
+    assert_eq!(f.notes.get("docs/a.md").await.unwrap().version, 5);
+}
+
 #[test]
 fn a_look_sends_only_what_is_held_no_longer() {
     let held = Why::Held {
@@ -1430,6 +1473,7 @@ async fn a_refused_token_ends_a_watch_that_would_go_on() {
         bind: "127.0.0.1:0".parse().unwrap(),
         actor: "fallback".into(),
         file_root: None,
+        write_files: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
