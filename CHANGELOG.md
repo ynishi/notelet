@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows Keep
 
 ## [Unreleased]
 
+## [0.13.1](https://github.com/ynishi/notelet/compare/v0.13.0...v0.13.1) - 2027-01-01
+
+### Fixed
+
+- update dependencies to releases with published security fixes
+
+### Other
+
+- update Cargo.toml dependencies
+
 ## [0.13.0](https://github.com/ynishi/notelet/compare/v0.12.1...v0.13.0) - 2027-01-01
 
 ### Added
