@@ -8,6 +8,14 @@
 //! neither the value, nor a part of it, nor the line it is on leaves this
 //! module.
 //!
+//! A private key is told by the whole marker that opens it: five dashes,
+//! `BEGIN` and a space, a label that is `PRIVATE KEY` alone or after words of
+//! upper-case letters and digits (`BLOCK` may follow it), and five dashes at
+//! once. No line of the key is asked for, so a key folded to one line, or
+//! written with `\n` as two characters, is found too. Text that only searches
+//! for such a marker (a regular expression), and the marker of a public key or
+//! a certificate, are not one.
+//!
 //! A URL whose host is loopback (`localhost` in any case, an IPv4 address in
 //! `127.0.0.0/8`, or `[::1]`) is not one of them: such a password is that of a
 //! throwaway database of this machine, which nobody else can reach, and many
@@ -119,10 +127,21 @@ pub fn find_secret(text: &str) -> Option<SecretKind> {
     has_url_password(text).then_some(SecretKind::UrlPassword)
 }
 
+/// Whether the marker that opens a private key occurs (see the module doc).
 fn has_private_key(text: &str) -> bool {
-    text.lines().any(|line| {
-        line.split_once("-----BEGIN ")
-            .is_some_and(|(_, rest)| rest.contains("PRIVATE KEY"))
+    const BEGIN: &str = "-----BEGIN ";
+    text.match_indices(BEGIN).any(|(at, _)| {
+        let rest = &text[at + BEGIN.len()..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == ' '))
+            .unwrap_or(rest.len());
+        let (label, close) = rest.split_at(end);
+        close.starts_with("-----")
+            && label
+                .strip_suffix(" BLOCK")
+                .unwrap_or(label)
+                .strip_suffix("PRIVATE KEY")
+                .is_some_and(|words| words.is_empty() || words.ends_with(' '))
     })
 }
 

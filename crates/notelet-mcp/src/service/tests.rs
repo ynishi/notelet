@@ -10,7 +10,9 @@ use notelet_core::{NotePath, Space, SpaceId, SpaceName};
 use super::*;
 use crate::files::scratch;
 use crate::watch::secret::SecretKind;
-use crate::watch::state::{Conflict, LastRound, Record, SpaceRecord, Stat, Tally};
+use crate::watch::state::{
+    Conflict, Failures, LastRound, Record, SpaceRecord, Stat, Tally, LISTED_FAILURES,
+};
 
 const BINARY: &str = "/opt/bin/notelet-mcp";
 
@@ -425,6 +427,41 @@ fn status_lists_what_is_stopped() {
     ] {
         assert!(status.contains(said), "{said}: {status}");
     }
+}
+
+#[test]
+fn status_lists_what_failed() {
+    let dir = scratch("service-failed");
+    let env = shell(&dir, "root");
+    let fake = Fake::default();
+    ran(install("notes", false), &env, &fake).unwrap();
+
+    let mut failures = Failures::default();
+    for n in 0..LISTED_FAILURES + 2 {
+        failures.push(&format!("notes/{n}.md"), "storage: down");
+    }
+    let record = Record {
+        sent: None,
+        last: Some(LastRound {
+            at: DateTime::from_timestamp(0, 0).unwrap(),
+            tally: Tally {
+                failures,
+                ..Tally::default()
+            },
+        }),
+    };
+    save_record(&env, &record);
+
+    let status = ran(status_of(Some("notes")), &env, &fake).unwrap();
+    for said in [
+        "failed 102)",
+        "failed: notes/0.md (storage: down)",
+        "failed: notes/99.md (storage: down)",
+        "failed, not listed: 2",
+    ] {
+        assert!(status.contains(said), "{said}: {status}");
+    }
+    assert!(!status.contains("notes/100.md"), "{status}");
 }
 
 #[test]

@@ -29,8 +29,9 @@
 //! Nothing deeper than the deepest pattern is read. The note path of a file is
 //! its path relative to `NOTELET_FILE_ROOT`. A matching file is left out, and
 //! counted, when it is hidden (or under a hidden directory), a symlink (links
-//! to directories are not followed either), over `--max-bytes`, not UTF-8, or
-//! its relative path is not a note path. What cannot be read counts as
+//! to directories are not followed either), over `--max-bytes`, not UTF-8,
+//! holds a NUL character (the store does not take one, so it is never sent),
+//! or its relative path is not a note path. What cannot be read counts as
 //! `failed` and is not taken for absent; what is gone by the time it is looked
 //! at is simply not there (the file root excepted).
 //!
@@ -67,6 +68,9 @@
 //! every round, is warned of once, and is not sent again until its stat changes
 //! or ten minutes pass. That is kept in the memory of the process, not in the
 //! record.
+//!
+//! The record of a round names what failed in it, each path with the reason
+//! that was logged ([`state::Failures`]); `service status` shows them.
 //!
 //! A stopped file (conflict or held) is looked at again when its stat changes,
 //! from step 1, and otherwise ten minutes after the last look, when the note

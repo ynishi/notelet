@@ -138,12 +138,15 @@ pub fn reconcile(body: &str, note: Option<&Note>) -> Reconciled {
 }
 
 /// A file the remote refused. It is kept in the memory of the process only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     /// The stat of the file that was refused.
     pub stat: Stat,
     /// When it was refused.
     pub at: DateTime<Utc>,
+    /// The reason as it was logged: a round that does not send the file again
+    /// still names it.
+    pub reason: String,
 }
 
 /// Whether a file is not sent again yet: it has the stat that was refused, and

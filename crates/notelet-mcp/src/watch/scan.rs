@@ -115,7 +115,11 @@ fn walk(root: &Path, select: &Select, max_bytes: u64) -> Walked {
     // directory, its segments under the root, whether one of them is hidden
     let mut stack = vec![(root.to_path_buf(), Vec::<String>::new(), false)];
     while let Some((dir, segments, hidden)) = stack.pop() {
-        let shown = segments.join("/");
+        let shown = if segments.is_empty() {
+            ".".to_string()
+        } else {
+            segments.join("/")
+        };
         let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound && !segments.is_empty();
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -170,6 +174,8 @@ fn walk(root: &Path, select: &Select, max_bytes: u64) -> Walked {
     }
     out.files.sort_by(|a, b| a.path.cmp(&b.path));
     out.skipped.sort();
+    // which failures are listed does not hang on the order of `read_dir`
+    out.failed.sort();
     out
 }
 
@@ -179,7 +185,8 @@ pub(super) enum Read {
     Body(String),
     /// It has the header lines of a conflict file.
     Unresolved,
-    NotUtf8,
+    /// What it holds is not sent, for this reason.
+    LeftOut(Skip),
     /// It is not the file of `stat` any more: a later round takes it.
     Changed,
     Failed(String),
@@ -214,9 +221,10 @@ pub(super) fn read_between(
         Err(kind) => return Read::Failed(kind.to_string()),
     }
     let read = match read(&FileRoot::new(root.to_path_buf())) {
+        Ok(body) if body.contains('\0') => Read::LeftOut(Skip::Nul),
         Ok(body) => Read::Body(body),
         Err(BodyError::Unresolved(_)) => Read::Unresolved,
-        Err(BodyError::NotUtf8(_)) => Read::NotUtf8,
+        Err(BodyError::NotUtf8(_)) => Read::LeftOut(Skip::NotUtf8),
         Err(BodyError::Other(e)) => Read::Failed(e.to_string()),
     };
     match same() {
@@ -371,7 +379,8 @@ impl Round<'_> {
     }
 
     fn fail(&mut self, path: &str, why: &dyn std::fmt::Display) -> anyhow::Result<()> {
-        self.tally.failed += 1;
+        let why = why.to_string();
+        self.tally.failures.push(path, &why);
         tracing::warn!(path = %path, reason = %why, "fail");
         self.say(format_args!("fail {path}: {why}"))
     }
@@ -441,8 +450,8 @@ impl Round<'_> {
                 self.stop_at(path, base, stat, Why::Conflict(Conflict::Unresolved))?;
                 return Ok(Ok(()));
             }
-            Read::NotUtf8 => {
-                self.skip(path.as_str(), Skip::NotUtf8)?;
+            Read::LeftOut(why) => {
+                self.skip(path.as_str(), why)?;
                 return Ok(Ok(()));
             }
             Read::Changed => {
@@ -520,7 +529,7 @@ impl Round<'_> {
         };
         let body = match self.read(path, stat).await? {
             Read::Body(body) => Some(body),
-            Read::Unresolved | Read::NotUtf8 => None,
+            Read::Unresolved | Read::LeftOut(_) => None,
             Read::Changed => return Ok(Ok(())),
             Read::Failed(reason) => {
                 self.fail(path.as_str(), &reason)?;
@@ -560,19 +569,21 @@ impl Round<'_> {
                 Ok(RoundEnd::SpaceChanged)
             }
             Ok(_) => {
+                let reason = error.chain().to_string();
                 let refusal = Refusal {
                     stat: found.stat,
                     at: self.now,
+                    reason: reason.clone(),
                 };
                 let known = self
                     .refused
                     .insert(found.path.clone(), refusal)
                     .is_some_and(|old| old.stat == found.stat);
                 if known {
-                    self.tally.failed += 1;
-                    tracing::debug!(path = %found.path, reason = %error.chain(), "fail again");
+                    self.tally.failures.push(found.path.as_str(), &reason);
+                    tracing::debug!(path = %found.path, reason = %reason, "fail again");
                 } else {
-                    self.fail(found.path.as_str(), &error.chain())?;
+                    self.fail(found.path.as_str(), &reason)?;
                 }
                 Ok(RoundEnd::Done)
             }
@@ -623,7 +634,10 @@ impl Round<'_> {
             writeln!(
                 self.out,
                 "created {} / replaced {} / adopted {} / skipped {skipped} / failed {} (dry run)",
-                t.created, t.replaced, t.adopted, t.failed
+                t.created,
+                t.replaced,
+                t.adopted,
+                t.failures.total()
             )?;
         }
         Ok(())
@@ -682,8 +696,14 @@ impl Round<'_> {
                 BeforeRead::Read => false,
             };
             // refused not long ago: it still fails, and is not tried again
-            if held_back(self.refused.get(&found.path), found.stat, self.now) {
-                self.tally.failed += 1;
+            let held = self
+                .refused
+                .get(&found.path)
+                .filter(|r| held_back(Some(r), found.stat, self.now));
+            if let Some(refusal) = held {
+                self.tally
+                    .failures
+                    .push(found.path.as_str(), &refusal.reason);
                 continue;
             }
             let called = if look_only {
