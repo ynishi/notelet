@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows Keep
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/ynishi/notelet/compare/v0.11.0...v0.12.0) - 2027-01-01
+
+### Added
+
+- register notelet-mcp watch as a systemd user service with notelet-mcp service
+- put the files of the file root to their notes as they change, with notelet-mcp watch
+
+### Other
+
+- Do not hold a watched file for a password in a loopback URL
+
 ## [0.11.0](https://github.com/ynishi/notelet/compare/v0.10.1...v0.11.0) - 2026-12-03
 
 ### Added
