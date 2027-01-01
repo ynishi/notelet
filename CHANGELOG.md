@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows Keep
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/ynishi/notelet/compare/v0.12.1...v0.13.0) - 2027-01-01
+
+### Added
+
+- write the local file of a chosen path when its note is put or appended to
+
 ## [0.12.1](https://github.com/ynishi/notelet/compare/v0.12.0...v0.12.1) - 2027-01-01
 
 ### Fixed
