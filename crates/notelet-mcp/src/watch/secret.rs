@@ -8,10 +8,18 @@
 //! neither the value, nor a part of it, nor the line it is on leaves this
 //! module.
 //!
+//! A URL whose host is loopback (`localhost` in any case, an IPv4 address in
+//! `127.0.0.0/8`, or `[::1]`) is not one of them: such a password is that of a
+//! throwaway database of this machine, which nobody else can reach, and many
+//! scripts hold one. A host that is only partly the same
+//! (`localhost.example.com`), or a list of hosts, is not loopback.
+//!
 //! An `sk-` token is one that has, after the prefix, a run of 20 or more
 //! letters and digits with no `-` or `_` in it and at least one digit in it. A
 //! random key has such a run (one in lower-case hex too); a kebab-case name
 //! does not.
+
+use std::net::Ipv4Addr;
 
 use crate::auth::TOKEN_PREFIX;
 
@@ -152,10 +160,27 @@ fn has_url_password(text: &str) -> bool {
             .next()
             .unwrap_or_default();
         has_scheme
-            && authority.rsplit_once('@').is_some_and(|(userinfo, _)| {
-                userinfo
-                    .split_once(':')
-                    .is_some_and(|(_, password)| !password.is_empty())
-            })
+            && authority
+                .rsplit_once('@')
+                .is_some_and(|(userinfo, address)| {
+                    userinfo
+                        .split_once(':')
+                        .is_some_and(|(_, password)| !password.is_empty())
+                        && !is_loopback(address)
+                })
     })
+}
+
+/// Whether `address` (`host` or `host:port`) is on this machine only.
+fn is_loopback(address: &str) -> bool {
+    // `host:port,host:port` names more than the first host
+    if address.contains(',') {
+        return false;
+    }
+    if let Some(port) = address.strip_prefix("[::1]") {
+        return port.is_empty() || port.starts_with(':');
+    }
+    let host = address.split_once(':').map_or(address, |(host, _)| host);
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
 }

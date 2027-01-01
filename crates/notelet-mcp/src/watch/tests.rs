@@ -864,6 +864,40 @@ fn each_shape_of_secret_is_found() {
     assert_eq!(find_secret(&no_digit), None);
 }
 
+#[test]
+fn a_url_password_is_held_unless_its_host_is_loopback() {
+    let url = |host: &str| ["postgres:", "//user:pw", "@", host, "/db"].concat();
+    for sent in [
+        "localhost",
+        "LocalHost:5432",
+        "127.0.0.1",
+        "127.0.0.1:5432",
+        "127.255.0.9",
+        "[::1]",
+        "[::1]:5432",
+    ] {
+        assert_eq!(find_secret(&url(sent)), None, "{sent}");
+    }
+    for held in [
+        "localhost.example.com",
+        "127.0.0.1.example.com",
+        "example-localhost:5432",
+        "128.0.0.1",
+        "[::2]",
+        "[::1].example.com",
+        "localhost:5432,db.example.invalid:5432",
+        "db.example.invalid",
+    ] {
+        assert_eq!(
+            find_secret(&url(held)),
+            Some(SecretKind::UrlPassword),
+            "{held}"
+        );
+    }
+    let both = format!("{}\n{}\n", url("localhost"), url("db.example.invalid"));
+    assert_eq!(find_secret(&both), Some(SecretKind::UrlPassword));
+}
+
 // --- the walk ---------------------------------------------------------------
 
 #[test]

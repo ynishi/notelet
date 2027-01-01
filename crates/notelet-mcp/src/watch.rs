@@ -48,7 +48,8 @@
 //!    header lines of a conflict file is stopped as unresolved.
 //! 4. A body with the hash of the last one sent only updates the recorded
 //!    stat.
-//! 5. A body that holds a secret of a known shape is held ([`secret`]).
+//! 5. A body that holds a secret of a known shape is held ([`secret`]). A URL
+//!    with a password whose host is loopback is not counted as one.
 //! 6. It is sent. **Whether the version holds is decided by the put of the
 //!    server alone.** With a recorded version, that version is the
 //!    `expected_version`. Without one, a path that has a history (it may have
