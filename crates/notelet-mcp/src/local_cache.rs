@@ -248,6 +248,8 @@ use tokio::task::{JoinHandle, JoinSet};
 
 pub use disk::DiskCache;
 use disk::{Snapshot, SnapshotSpace};
+// also how `crate::watch` keeps its record private
+pub(crate) use disk::{create_private_dir, private_file};
 use store::Store;
 
 /// Seconds a delta listing reaches back from `hw`. See the module doc,

@@ -4,6 +4,7 @@
 //! notelet-mcp serve     # streamable HTTP MCP at http://<bind>/mcp (default), read-only view at /ui/s/<space>/
 //! notelet-mcp stdio     # the same server over stdin/stdout, for local clients
 //! notelet-mcp migrate   # apply migrations and exit
+//! notelet-mcp watch --include <pattern>... --ext <list>  # send files under the file root to a remote
 //! notelet-mcp import <dir> --space <name> [--prefix <p>] [--dry-run]   # file tree -> notes (operator)
 //! notelet-mcp export <dir> --space <name> [--prefix <p>]               # notes -> file tree (operator)
 //! notelet-mcp space list                                # the spaces and their ids (operator)
@@ -14,8 +15,8 @@
 //! ```
 //!
 //! Configuration is environment only (see [`config`]): a database URL (or,
-//! for `serve` and `stdio`, the URL and token of a remote notelet in its
-//! place, see [`remote`]; under `stdio` with `NOTELET_LOCAL_CACHE=true` behind
+//! for `serve`, `stdio` and `watch`, the URL and token of a remote notelet in
+//! its place, see [`remote`]; under `stdio` with `NOTELET_LOCAL_CACHE=true` behind
 //! a local cache that starts without waiting for the remote, see
 //! [`local_cache`]), bearer tokens (each mapped to the space it reaches and
 //! the actor it writes as), a bind address, a fallback actor name, and with a
@@ -34,7 +35,8 @@
 //! through [`render`]; the signed codes and cookies of that login in
 //! [`ui_login`]; the wire vocabulary shared by the server and the remote
 //! adapter (the body of a failed tool result, and the names of the
-//! validation reasons) in [`wire`].
+//! validation reasons) in [`wire`]; `watch`, which puts the files under the
+//! file root to their notes as they change, in [`watch`].
 //!
 //! ## Spaces
 //!
@@ -118,6 +120,7 @@ mod server;
 mod transfer;
 mod ui;
 mod ui_login;
+mod watch;
 mod wire;
 
 use std::sync::Arc;
@@ -154,6 +157,9 @@ enum Cmd {
     Stdio,
     /// Apply migrations and exit.
     Migrate,
+    /// Put the files under NOTELET_FILE_ROOT to a remote notelet as they
+    /// change.
+    Watch(watch::WatchArgs),
     /// Import every regular file under DIR as a note of one space (operator bulk load).
     Import {
         /// Directory to walk recursively.
@@ -355,6 +361,7 @@ async fn main() -> anyhow::Result<()> {
             let access = open_access(plan, &cfg.actor).await?;
             server::run_http(access, cfg).await
         }
+        Cmd::Watch(args) => watch::command(args, cfg, backend).await,
         Cmd::Migrate => {
             let spaces = PgSpaces::connect(backend.database_url("migrate")?).await?;
             spaces.migrate().await?;

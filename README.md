@@ -59,7 +59,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/ynishi/notelet/rel
 
 ## Run
 
-Requirements: a Postgres database, or (for `serve` and `stdio` only) another notelet to forward to. Local development points at a hosted dev database; there is no local Docker setup to maintain.
+Requirements: a Postgres database, or (for `serve`, `stdio` and `watch` only) another notelet to forward to. Local development points at a hosted dev database; there is no local Docker setup to maintain.
 
 ```sh
 export NOTELET_DATABASE_URL=postgres://...      # or DATABASE_URL
@@ -72,6 +72,7 @@ export RUST_LOG=info                            # log level; default info
 notelet-mcp serve                               # streamable HTTP at /mcp, /healthz open
 notelet-mcp stdio                               # one local client over stdin/stdout
 notelet-mcp migrate                             # apply migrations and exit
+notelet-mcp watch --include 'notes/*/drafts/*' --ext md  # put files under NOTELET_FILE_ROOT to a remote, see "Watching the file root"
 notelet-mcp space list                          # operator commands for spaces, see "Spaces" below
 notelet-mcp import ./notes --space alpha --prefix projects/x  # file tree -> notes (--dry-run to preview)
 notelet-mcp export ./backup --space alpha       # notes -> file tree
@@ -99,7 +100,7 @@ Migrations are embedded and applied on start.
 
 ### Using another notelet as the store
 
-Instead of a database, `serve` and `stdio` can forward every read and write to a hosted notelet over MCP, so a laptop keeps its own endpoint (`serve` also keeps `/ui`) without a database or the database URL. The remote decides the space by the token this process presents to it, so a space in a local entry, or `NOTELET_SPACE`, stops the start; the process asks the remote's `space_current` for its space, so the remote must be 0.9 or later (a 0.8 remote is refused: upgrade it first). Without the cache it asks again on every `space_current` call and every browser-view request (one extra round trip; the view answers `502` if the remote does not):
+Instead of a database, `serve` and `stdio` (and `watch`, which has no other way) can forward every read and write to a hosted notelet over MCP, so a laptop keeps its own endpoint (`serve` also keeps `/ui`) without a database or the database URL. The remote decides the space by the token this process presents to it, so a space in a local entry, or `NOTELET_SPACE`, stops the start; the process asks the remote's `space_current` for its space, so the remote must be 0.9 or later (a 0.8 remote is refused: upgrade it first). Without the cache it asks again on every `space_current` call and every browser-view request (one extra round trip; the view answers `502` if the remote does not):
 
 ```sh
 export NOTELET_REMOTE_URL=https://<host>/mcp      # instead of NOTELET_DATABASE_URL
@@ -107,7 +108,7 @@ export NOTELET_REMOTE_TOKEN_FILE=~/.notelet/token # or NOTELET_REMOTE_TOKEN; the
 notelet-mcp stdio
 ```
 
-Setting both a remote URL and a database URL stops startup; a global `DATABASE_URL` counts, so set `NOTELET_DATABASE_URL=` to empty to mask it. `migrate`, `space`, `import` and `export` need the database and fail if `NOTELET_REMOTE_URL` is set; no migrations run in remote mode. Writes are recorded under the actor of the remote token: the remote cannot be told another name, so give each client machine its own token there (the local `NOTELET_TOKENS` / `NOTELET_TOKEN` only decide who may call this process; `NOTELET_ACTOR` has no effect on the remote). The process holds one MCP session to the remote for all its local sessions (re-opened if the remote expires it), does not start if the remote is unreachable (except `stdio` with the local cache below on), and gives up on a connect or a call after 30 seconds (not configurable; the cancel rmcp posts after a timed-out call is bounded by 2 seconds, so a stalled call costs about 32 seconds, and N concurrent stalled calls about 30 seconds plus 2 per call, since cancels go out one at a time). A transport error message names the remote URL (for your own log and client); the token never appears. `NOTELET_REMOTE_TOKEN` is the credential this process presents; `NOTELET_TOKEN` is one it accepts. `append` and `delete` take two calls to the remote (a read-back, and a read before the delete), so they are not atomic with other writers beyond what the remote's version check gives.
+Setting both a remote URL and a database URL stops startup; a global `DATABASE_URL` counts, so set `NOTELET_DATABASE_URL=` to empty to mask it. `watch` uses the same two variables (see "Watching the file root" below). `migrate`, `space`, `import` and `export` need the database and fail if `NOTELET_REMOTE_URL` is set; no migrations run in remote mode. Writes are recorded under the actor of the remote token: the remote cannot be told another name, so give each client machine its own token there (the local `NOTELET_TOKENS` / `NOTELET_TOKEN` only decide who may call this process; `NOTELET_ACTOR` has no effect on the remote). The process holds one MCP session to the remote for all its local sessions (re-opened if the remote expires it), does not start if the remote is unreachable (except `stdio` with the local cache below on, and `watch`, which tries again at its next round unless it runs with `--once` or `--dry-run`), and gives up on a connect or a call after 30 seconds (not configurable; the cancel rmcp posts after a timed-out call is bounded by 2 seconds, so a stalled call costs about 32 seconds, and N concurrent stalled calls about 30 seconds plus 2 per call, since cancels go out one at a time). A transport error message names the remote URL (for your own log and client); the token never appears. `NOTELET_REMOTE_TOKEN` is the credential this process presents; `NOTELET_TOKEN` is one it accepts. `append` and `delete` take two calls to the remote (a read-back, and a read before the delete), so they are not atomic with other writers beyond what the remote's version check gives.
 
 #### Local cache
 
@@ -124,6 +125,26 @@ notelet-mcp stdio
 - **Other clients' writes** show up after at most one poll (every 30 s) plus a round trip. A delete by another client shows up after at most about 5 minutes (every 10th poll lists all paths), or at once when a read or write meets `NotFound`. Tool answers do not say how old the data is.
 - **Start** does not wait for the remote: with a snapshot on disk, reads are answered from it at once and the copy refills in the background; without one, reads go to the remote until the first fill. A call that needs the remote while it is not connected (a read before the first fill, `note_history`, a write) connects first, sharing the attempt with the background task, so it waits for that connect (30 seconds at most) rather than failing at once. One lost call fails only that call, as without the cache. While the remote is unreachable the background task retries with a back-off (30 s doubling to 5 minutes) that never delays a call, reads of a filled copy keep working with the last synced state, and writes fail.
 - **On disk**: `$XDG_CACHE_HOME/notelet/<key>/` (else `$HOME/.cache/notelet/<key>/`, on macOS `~/Library/Caches/notelet/<key>/`), where `<key>` is the first 16 hex digits of a sha256 over the remote URL and the digest of the remote token, so the host name is not in the path and the same URL with another token is another directory. The snapshot records the space. The cache checks it at every connect and at the start of every poll pass, and drops the copy and the snapshot and refills when the remote reports another. A token is not moved between spaces, issue a new one: after the remote restarts with the token in another space, until the first check, reads from the copy and `space_current` may still show the old space (`local_cache` crate doc, "The space"). Directories written by 0.8 are orphaned after the upgrade (the first start re-reads from the remote); they still hold note bodies, so delete them by hand. The directory is created `0700` and its files `0600` (an existing one is tightened). One process holds a lock on `<dir>/lock` and writes `notes.json` (at most every 30 s, after a change); the others read it once at start and keep their copy in memory. A final write happens when `stdio` ends at stdin EOF; on a signal up to 30 seconds of changes are not written, which loses nothing (the writes are on the remote) and the next start's relist repairs it. Delete the directory to start over.
+
+#### Watching the file root
+
+A file written to disk is not a note until someone puts it. `watch` does that: it looks at chosen files under `NOTELET_FILE_ROOT` and puts those that changed to the note of the same relative path on the remote.
+
+```sh
+export NOTELET_REMOTE_URL=https://<host>/mcp
+export NOTELET_REMOTE_TOKEN_FILE=~/.notelet/token
+export NOTELET_FILE_ROOT=/path/to/work
+notelet-mcp watch --include 'notes/*/drafts/*' --ext md,txt --dry-run   # what one round would do
+notelet-mcp watch --include 'notes/*/drafts/*' --ext md,txt             # every 30 s; --once for one round
+```
+
+- `--include` (once per pattern) and `--ext` are required. `*` matches inside one path segment; there is no `**`, and nothing deeper than the deepest pattern is read. Hidden files, symlinks, files over `--max-bytes` (262144), non-UTF-8 files and names that are no note path are left out and counted.
+- A file is sent once it has been unchanged for `--settle` seconds (60), by a round every `--interval` seconds (30), so at most about 90 seconds after its last change. Content overwritten before that is not kept.
+- It is one way: no merge, and a deleted file does not delete its note. The put names the version `watch` sent last, so a change made on the note in between is not overwritten: the file is reported as a conflict, and you resolve it as usual (`note_put` with `from_file` and `on_conflict: "mark"`, then `note_restore`). A note that was deleted is not created again.
+- A file holding a secret of a fixed shape (a private key, a notelet, GitHub, AWS, Slack or `sk-` token, a URL with a password) is held and not sent. Other secrets are not recognised.
+- What was sent is recorded in `$XDG_STATE_HOME/notelet/<key>/watch.json` (else `$HOME/.local/state`), with the remote's space: if the token reaches another space, nothing is sent until you remove that file. The record holds versions and hashes, no bodies.
+
+The rules are in the module doc of `watch`.
 
 Logs go to stderr (`stdout` is the protocol in `stdio` mode). `RUST_LOG` selects the level (default `info`). `rmcp` is held at `info` and `sqlx` at `warn` unless `RUST_LOG` names them, because rmcp's `debug` output includes whole requests and results.
 

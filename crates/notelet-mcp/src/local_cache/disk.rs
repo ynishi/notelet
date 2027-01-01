@@ -160,7 +160,7 @@ impl DiskCache {
 }
 
 /// Mode 0600 on unix, whatever the file had; elsewhere nothing.
-fn private_file(path: &std::path::Path) -> io::Result<()> {
+pub(crate) fn private_file(path: &std::path::Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -174,7 +174,7 @@ fn private_file(path: &std::path::Path) -> io::Result<()> {
 /// `dir` and any missing parents, 0700 on unix; an existing `dir` is brought
 /// to 0700 too, so a directory made by something else cannot leave bodies
 /// readable.
-fn create_private_dir(dir: &std::path::Path) -> io::Result<()> {
+pub(crate) fn create_private_dir(dir: &std::path::Path) -> io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]

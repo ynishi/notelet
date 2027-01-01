@@ -20,7 +20,9 @@
 //! each space a client registers). It is one of the places where local state
 //! does not say which space it belongs to (see [`crate`], "Spaces"; the local
 //! cache and the browser view do know theirs, the file root and the
-//! `notelet:` reference do not).
+//! `notelet:` reference do not). The files themselves still carry none, but
+//! the record of [`crate::watch`] does: it holds the space it sent to, and
+//! `watch` sends nothing when its token reaches another one.
 //!
 //! # The file root
 //!
@@ -169,6 +171,39 @@ fn refused(msg: impl Into<String>) -> FileError {
     FileError::Refused(msg.into())
 }
 
+/// Why [`FileRoot::try_read_body`] gave no body, as a value a caller can act
+/// on. As a [`FileError`] it is the error of `note_put`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BodyError {
+    /// A line of the file is a notelet header: an unresolved conflict. Holds
+    /// the name asked for.
+    Unresolved(String),
+    /// The file is not UTF-8. Holds the name asked for.
+    NotUtf8(String),
+    /// Anything else: a refused name, not a regular file, the disk.
+    Other(FileError),
+}
+
+impl From<FileError> for BodyError {
+    fn from(e: FileError) -> Self {
+        Self::Other(e)
+    }
+}
+
+impl From<BodyError> for FileError {
+    fn from(e: BodyError) -> Self {
+        match e {
+            BodyError::Unresolved(name) => refused(format!(
+                "{name:?} still has conflict markers (a line starting with \
+                 `<<<<<<< ours (local`, `||||||| base (v` or `>>>>>>> theirs (v`): \
+                 resolve it, or note_restore it to one side, then put again"
+            )),
+            BodyError::NotUtf8(name) => refused(format!("{name:?}: not valid UTF-8")),
+            BodyError::Other(e) => e,
+        }
+    }
+}
+
 fn io(what: &str, name: &str, e: &std::io::Error) -> FileError {
     FileError::Io(format!("{what} {name:?}: {}", e.kind()))
 }
@@ -314,25 +349,33 @@ impl FileRoot {
 
     /// Read `name` as UTF-8 text. It must be an existing regular file.
     pub fn read_text(&self, name: &str) -> Result<String, FileError> {
+        self.read_utf8(name).map_err(FileError::from)
+    }
+
+    fn read_utf8(&self, name: &str) -> Result<String, BodyError> {
         let path = self.resolve(name)?;
         let meta = std::fs::metadata(&path).map_err(|e| io("cannot read", name, &e))?;
         if !meta.is_file() {
-            return Err(refused(format!("{name:?}: not a regular file")));
+            return Err(refused(format!("{name:?}: not a regular file")).into());
         }
         let bytes = std::fs::read(&path).map_err(|e| io("cannot read", name, &e))?;
-        String::from_utf8(bytes).map_err(|_| refused(format!("{name:?}: not valid UTF-8")))
+        String::from_utf8(bytes).map_err(|_| BodyError::NotUtf8(name.to_string()))
     }
 
     /// Read the body for `note_put` from `name`: UTF-8, and without a notelet
     /// header line.
     pub fn read_body(&self, name: &str) -> Result<String, FileError> {
-        let text = self.read_text(name)?;
+        self.try_read_body(name).map_err(FileError::from)
+    }
+
+    /// [`read_body`], with why there is no body as a value. The file is read
+    /// once.
+    ///
+    /// [`read_body`]: FileRoot::read_body
+    pub fn try_read_body(&self, name: &str) -> Result<String, BodyError> {
+        let text = self.read_utf8(name)?;
         if has_notelet_header(&text) {
-            return Err(refused(format!(
-                "{name:?} still has conflict markers (a line starting with \
-                 `<<<<<<< ours (local`, `||||||| base (v` or `>>>>>>> theirs (v`): \
-                 resolve it, or note_restore it to one side, then put again"
-            )));
+            return Err(BodyError::Unresolved(name.to_string()));
         }
         Ok(text)
     }

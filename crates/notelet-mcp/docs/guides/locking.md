@@ -43,6 +43,10 @@ The error is still `kind: "Conflict"` with `current_version`, plus `marked: true
 
 Resolve it by editing the file, or by `note_restore { file, source }` with `"ours"`, `"theirs"` or `"base"`, which gives back that body exactly. The answer has `expected_version`, always the theirs version (`current_version`): pass it to the next put. It also has `section_version`, the version the restored body belongs to: theirs or base, null for ours. Restoring ours and putting overwrites theirs, as `git checkout --ours` does; restore theirs and edit if you want to keep their work. A file whose headers or counts do not fit is refused and left unchanged. `note_put` refuses a `from_file` with a line that starts with `<<<<<<< ours (local`, `||||||| base (v` or `>>>>>>> theirs (v`; a bare `=======` or a quoted git conflict is fine.
 
+### A conflict reported by `watch`
+
+`notelet-mcp watch` puts files with the version it sent last. When the note has moved on, it does not overwrite it: it leaves the file and the note as they are and reports the path as a conflict. Resolve it with the same tools: `note_put { path, from_file, expected_version, on_conflict: "mark" }` (give the version you read, or omit it if you read none: the put then loses and marks the file with the current body), then edit or `note_restore`, and put with the answer's `expected_version`. Once the note and the file have the same body, `watch` takes that version as its own, within ten minutes or at the file's next change. While the file still has the header lines, `watch` does not send it.
+
 ## Creating
 
 Omit `expected_version` to say "this note must not exist yet". If it does,
