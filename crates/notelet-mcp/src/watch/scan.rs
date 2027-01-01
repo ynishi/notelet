@@ -13,8 +13,8 @@ use notelet_core::domain::sha256_hex;
 use notelet_core::{CoreError, History, NotePath, NoteService};
 
 use super::decide::{
-    after_read, before_read, delivery, held_back, reconcile, space_match, AfterRead, BeforeRead,
-    Delivery, Reconciled, Refusal, SpaceMatch,
+    after_read, before_read, delivery, held_back, on_review, reconcile, space_match, AfterRead,
+    BeforeRead, Delivery, OnReview, Reconciled, Refusal, SpaceMatch,
 };
 use super::include::{Select, Verdict};
 use super::secret::find_secret;
@@ -443,10 +443,10 @@ impl Round<'_> {
         let Found { path, stat } = found;
         let stat = *stat;
         let entry = self.record.entry(path).cloned();
-        let base = entry.as_ref().and_then(Entry::base).cloned();
         let body = match self.read(path, stat).await? {
             Read::Body(body) => body,
             Read::Unresolved => {
+                let base = entry.as_ref().and_then(Entry::base).cloned();
                 self.stop_at(path, base, stat, Why::Conflict(Conflict::Unresolved))?;
                 return Ok(Ok(()));
             }
@@ -463,23 +463,37 @@ impl Round<'_> {
                 return Ok(Ok(()));
             }
         };
-        let hash = sha256_hex(&body);
-        let base = match after_read(entry.as_ref(), &hash) {
+        self.deliver(found, entry.as_ref(), &body).await
+    }
+
+    /// Steps 4 to 6 ([`super`]) for a body that was read, whether the file
+    /// changed or a look let it go: the one way to a put. `Err` is a failed
+    /// call to the remote.
+    async fn deliver(
+        &mut self,
+        found: &Found,
+        entry: Option<&Entry>,
+        body: &str,
+    ) -> anyhow::Result<Result<(), CoreError>> {
+        let Found { path, stat } = found;
+        let stat = *stat;
+        let hash = sha256_hex(body);
+        let base = match after_read(entry, &hash) {
             AfterRead::StatOnly(base) => {
                 self.set(path, Entry::Clean { base, stat });
                 return Ok(Ok(()));
             }
             AfterRead::Send(base) => base,
         };
-        if let Some(kind) = find_secret(&body) {
+        if let Some(kind) = find_secret(body) {
             self.stop_at(path, base, stat, Why::Held { kind })?;
             return Ok(Ok(()));
         }
         let notes = self.target.notes();
         let sent = if self.ctx.dry_run {
-            foresee(notes, path, &body, base.as_ref()).await
+            foresee(notes, path, body, base.as_ref()).await
         } else {
-            send(notes, path, &body, base.as_ref(), &self.ctx.by).await
+            send(notes, path, body, base.as_ref(), &self.ctx.by).await
         };
         let version = match sent {
             Ok(Sent::Created(version)) => {
@@ -519,12 +533,17 @@ impl Round<'_> {
         Ok(Ok(()))
     }
 
-    /// A stopped file that has rested: when the note has the file's body,
-    /// adopt it. The body is not sent. `Err` is a failed call to the remote.
+    /// A stopped file that has rested. A held file in which no secret is found
+    /// any more is [delivered](Self::deliver). Otherwise nothing is sent: when
+    /// the note has the file's body, it is adopted. `Err` is a failed call to
+    /// the remote.
     async fn review(&mut self, found: &Found) -> anyhow::Result<Result<(), CoreError>> {
         let Found { path, stat } = found;
         let stat = *stat;
-        let Some(Entry::Stopped { base, why, .. }) = self.record.entry(path).cloned() else {
+        let Some(entry) = self.record.entry(path).cloned() else {
+            return Ok(Ok(()));
+        };
+        let Entry::Stopped { base, why, .. } = entry.clone() else {
             return Ok(Ok(()));
         };
         let body = match self.read(path, stat).await? {
@@ -537,6 +556,9 @@ impl Round<'_> {
             }
         };
         if let Some(body) = body {
+            if on_review(why, find_secret(&body)) == OnReview::Send {
+                return self.deliver(found, Some(&entry), &body).await;
+            }
             let note = match current_note(self.target.notes(), path).await {
                 Ok(note) => note,
                 Err(e) => return Ok(Err(e)),
@@ -682,7 +704,7 @@ impl Round<'_> {
                 break;
             }
             let entry = self.record.entry(&found.path);
-            let look_only = match before_read(entry, found.stat, self.now, self.ctx.settle) {
+            let rested = match before_read(entry, found.stat, self.now, self.ctx.settle) {
                 BeforeRead::Wait => {
                     self.say(format_args!("wait {}", found.path))?;
                     continue;
@@ -706,7 +728,7 @@ impl Round<'_> {
                     .push(found.path.as_str(), &refusal.reason);
                 continue;
             }
-            let called = if look_only {
+            let called = if rested {
                 self.review(found).await?
             } else {
                 self.examine(found).await?

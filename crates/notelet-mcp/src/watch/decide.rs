@@ -1,15 +1,17 @@
 //! The judgments of one file, as pure functions: what to do with it before it
-//! is read, what to do once its body is known, whether to put it or only
-//! compare it with the note, what to do when the note does not have the
-//! expected version, whether a file the remote refused is tried again, and
-//! whether the remote is still in the space of the record. The time is passed
-//! in; nothing here reads a clock, a file or the remote.
+//! is read, what a look at a stopped file does, what to do once its body is
+//! known, whether to put it or only compare it with the note, what to do when
+//! the note does not have the expected version, whether a file the remote
+//! refused is tried again, and whether the remote is still in the space of the
+//! record. The time is passed in; nothing here reads a clock, a file or the
+//! remote.
 
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use notelet_core::{Note, Space};
 
+use super::secret::SecretKind;
 use super::state::{Base, Conflict, Entry, Stat, Why};
 
 /// How long a stopped file rests before the note is looked at again, and a
@@ -31,8 +33,8 @@ pub enum BeforeRead {
     /// The stat is that of the stopped record, looked at less than [`RECHECK`]
     /// ago: neither read nor communicate. It is still stopped, for this reason.
     Stopped(Why),
-    /// Stopped and not looked at for [`RECHECK`]: compare with the note, send
-    /// nothing.
+    /// Stopped and not looked at for [`RECHECK`]: look at it again
+    /// ([`on_review`]).
     Review,
     /// Read the body.
     Read,
@@ -73,6 +75,24 @@ pub fn before_read(
             }
         }
         _ => BeforeRead::Read,
+    }
+}
+
+/// What a look at a stopped file ([`BeforeRead::Review`]) does with its body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnReview {
+    /// Send nothing: adopt a note that has this body, else it stays stopped.
+    Compare,
+    /// What held the file is not found in it any more: send it.
+    Send,
+}
+
+/// See [`OnReview`]. `found` is what the secret check of this build finds in
+/// the body. Only a held file is let go this way: a conflict needs a person.
+pub fn on_review(why: Why, found: Option<SecretKind>) -> OnReview {
+    match (why, found) {
+        (Why::Held { .. }, None) => OnReview::Send,
+        (Why::Held { .. }, Some(_)) | (Why::Conflict(_), _) => OnReview::Compare,
     }
 }
 

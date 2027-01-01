@@ -15,7 +15,7 @@ notelet is small on purpose. The bar for a change is "does the model need this?"
 1. Open an issue describing the change in terms of the model (note / revision / filter / page / tool).
 2. Branch from `main`. Make the change. Update the doc comments in the same change; `CHANGELOG.md` is written by the release PR (see Releases).
 3. `just check` and `just test` must pass. If you touched `pg.rs`, run `just test-pg-local` (a throwaway Docker Postgres).
-4. Open a pull request. A maintainer reviews and merges; contributors do not push to `main`.
+4. Open a pull request. A maintainer reviews and merges; contributors do not push to `main`. Who may push a topic branch and merge its pull request, agents included, is as the table in [PUBLIC_DEVELOPMENT.md](PUBLIC_DEVELOPMENT.md#boundaries-that-agents-and-humans-both-follow) says.
 
 ## Verification
 

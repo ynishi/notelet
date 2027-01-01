@@ -16,14 +16,15 @@ use notelet_core::{
     SpaceId, SpaceName,
 };
 
-use super::decide::{before_read, reconcile, BeforeRead, Reconciled};
+use super::decide::{before_read, on_review, reconcile, BeforeRead, OnReview, Reconciled};
 use super::include::{Select, Verdict};
 use super::scan::{
     read_between, read_stable, round, stat_of, Ctx, Memory, Read, Refusals, RoundEnd,
 };
 use super::secret::{find_secret, SecretKind};
 use super::state::{
-    state_dir, Conflict, Entry, Failures, Record, RecordFile, Skip, Stat, Why, LISTED_FAILURES,
+    state_dir, Base, Conflict, Entry, Failures, Record, RecordFile, Skip, SpaceRecord, Stat, Why,
+    LISTED_FAILURES,
 };
 use super::{run, Connector, RemoteConnector, Settings, Target};
 use crate::auth::{digest, Access, Actor, Bound, CurrentSpace, Resolver};
@@ -311,6 +312,27 @@ impl Fixture {
             Entry::Clean { base, .. } => base.version,
             stopped @ Entry::Stopped { .. } => panic!("stopped: {stopped:?}"),
         }
+    }
+
+    /// Record `rel`, as it is now, as held since a look at `at`, whatever
+    /// its body: what an earlier check can leave behind.
+    fn hold(&self, rel: &str, base: Option<Base>, at: DateTime<Utc>) {
+        let mut record = self.record();
+        let sent = record.sent.get_or_insert_with(|| SpaceRecord {
+            space: space(1),
+            paths: BTreeMap::new(),
+        });
+        let stat = stat_of(&std::fs::metadata(self.root.join(rel)).unwrap()).unwrap();
+        let entry = Entry::Stopped {
+            base,
+            stat,
+            why: Why::Held {
+                kind: SecretKind::PrivateKey,
+            },
+            checked_at: at,
+        };
+        sent.paths.insert(NotePath::parse(rel).unwrap(), entry);
+        RecordFile::save(self.record_file().path(), &record.encode().unwrap()).unwrap();
     }
 
     /// One round against `target`, from the record on disk.
@@ -718,6 +740,80 @@ async fn a_hand_put_is_adopted_at_the_next_look() {
     assert_eq!(f.base("docs/a.md"), 2);
 }
 
+#[test]
+fn a_look_sends_only_what_is_held_no_longer() {
+    let held = Why::Held {
+        kind: SecretKind::ApiKey,
+    };
+    assert_eq!(on_review(held, None), OnReview::Send);
+    assert_eq!(on_review(held, Some(SecretKind::ApiKey)), OnReview::Compare);
+    for conflict in [
+        Conflict::Unresolved,
+        Conflict::Diverged { version: 1 },
+        Conflict::Deleted,
+    ] {
+        assert_eq!(
+            on_review(Why::Conflict(conflict), None),
+            OnReview::Compare,
+            "{conflict}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_held_file_the_check_lets_through_is_sent_once_at_the_next_look() {
+    let f = Fixture::new("released");
+    f.write("docs/a.md", "one\n");
+    f.hold("docs/a.md", None, later(0));
+    f.round(later(9)).await;
+    assert_eq!(f.repo.calls(), (0, 0, 0), "not looked at again yet");
+
+    let target = MemoryTarget::new(f.repo.clone(), 1);
+    let (_, out) = f.round_on(&target, later(10), true).await;
+    assert!(out.contains("create docs/a.md"), "{out}");
+    assert_eq!(f.repo.puts(), 0, "a dry run puts nothing");
+
+    f.round(later(10)).await;
+    assert_eq!(f.repo.puts(), 1);
+    assert_eq!(f.body("docs/a.md").await, "one\n");
+    assert_eq!(f.base("docs/a.md"), 1);
+
+    f.round(later(21)).await;
+    assert_eq!(f.repo.puts(), 1, "sent once");
+}
+
+#[tokio::test]
+async fn a_held_file_that_is_let_through_replaces_the_version_of_its_base() {
+    let f = Fixture::new("released-base");
+    f.write("docs/a.md", "one\n");
+    f.round(later(0)).await;
+    let Entry::Clean { base, .. } = f.entry("docs/a.md") else {
+        panic!("not clean");
+    };
+    f.write("docs/a.md", "two\n");
+    f.hold("docs/a.md", Some(base), later(1));
+    f.round(later(11)).await;
+    assert_eq!((f.repo.puts(), f.base("docs/a.md")), (2, 2));
+    assert_eq!(f.body("docs/a.md").await, "two\n");
+}
+
+#[tokio::test]
+async fn a_held_file_that_still_holds_a_secret_is_sent_at_no_look() {
+    let f = Fixture::new("still-held");
+    let key = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+    f.write("docs/a.md", &format!("{key}\n"));
+    for minutes in [0, 11, 22, 33] {
+        f.round(later(minutes)).await;
+    }
+    assert_eq!(f.repo.puts(), 0);
+    assert_eq!(
+        f.why("docs/a.md"),
+        Why::Held {
+            kind: SecretKind::PrivateKey
+        }
+    );
+}
+
 #[tokio::test]
 async fn a_dry_run_reads_the_note_where_the_record_has_a_base() {
     let f = Fixture::new("foresee");
@@ -878,6 +974,8 @@ fn a_private_key_is_told_by_the_whole_marker_that_opens_it() {
         marker(&["OPENSSH PRIVATE", " KEY"].concat()),
         marker(&["ENCRYPTED PRIVATE", " KEY"].concat()),
         marker(&["PGP PRIVATE", " KEY BLOCK"].concat()),
+        // a word of the label may hold digits
+        marker(&["X25519 PRIVATE", " KEY"].concat()),
         format!("  key: \"{private}\""),
         // one line, with `\n` as two characters
         format!("{private}\\nAAAA\\n"),
@@ -890,9 +988,15 @@ fn a_private_key_is_told_by_the_whole_marker_that_opens_it() {
             "{sample}"
         );
     }
+    let unclosed = format!("{dashes}BEGIN {}", ["PRIVATE", " KEY"].concat());
     let plain = [
-        // what searches for the marker
+        // a pattern with other characters where the label is
         marker(&["[A-Z ]*PRIVATE", " KEY"].concat()),
+        // no five dashes at once after the label
+        unclosed.clone(),
+        format!("{unclosed} and later {dashes}"),
+        // `PRIVATE KEY` as the end of another word
+        marker(&["XPRIVATE", " KEY"].concat()),
         "a PRIVATE KEY is kept out of notes".to_string(),
         marker("PUBLIC KEY"),
         marker("RSA PUBLIC KEY"),
@@ -1041,6 +1145,45 @@ async fn a_directory_that_cannot_be_read_is_failed() {
 }
 
 // --- what failed ------------------------------------------------------------
+
+#[cfg(unix)]
+#[tokio::test]
+async fn what_cannot_be_read_is_listed_by_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("locked-order");
+    // made neither in the order of their names nor in the reverse of it
+    let names = ["c", "h", "a", "f", "b", "g", "d", "e"];
+    let dirs = names.map(|name| f.root.join("docs").join(name));
+    let mode = |mode| {
+        for dir in &dirs {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    for dir in &dirs {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    mode(0o000);
+    // a privileged user reads them all the same: nothing to check then
+    let privileged = std::fs::read_dir(&dirs[0]).is_ok();
+    if !privileged {
+        let mut settings = f.settings(true);
+        settings.ctx.select = Select::parse(&["docs/*/*".into()], &["md".into()]).unwrap();
+        let (_tx, stop) = tokio::sync::watch::channel(false);
+        run(settings, &f.repo, stop, &mut Vec::new()).await.unwrap();
+    }
+    mode(0o700);
+    if privileged {
+        return;
+    }
+    let failures = f.record().last.unwrap().tally.failures;
+    let listed: Vec<&str> = failures
+        .listed()
+        .iter()
+        .map(|failure| failure.path.as_str())
+        .collect();
+    let sorted = ["a", "b", "c", "d", "e", "f", "g", "h"].map(|name| format!("docs/{name}"));
+    assert_eq!(listed, sorted);
+}
 
 #[tokio::test]
 async fn what_failed_is_recorded_by_path_with_its_reason() {

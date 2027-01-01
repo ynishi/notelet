@@ -12,9 +12,11 @@
 //! `BEGIN` and a space, a label that is `PRIVATE KEY` alone or after words of
 //! upper-case letters and digits (`BLOCK` may follow it), and five dashes at
 //! once. No line of the key is asked for, so a key folded to one line, or
-//! written with `\n` as two characters, is found too. Text that only searches
-//! for such a marker (a regular expression), and the marker of a public key or
-//! a certificate, are not one.
+//! written with `\n` as two characters, is found too. A pattern with other
+//! characters where the label is (a character class of a regular expression,
+//! say) is not one. A text that writes the whole marker out is one, also when
+//! it only searches for it. The marker of a public key or a certificate is not
+//! one.
 //!
 //! A URL whose host is loopback (`localhost` in any case, an IPv4 address in
 //! `127.0.0.0/8`, or `[::1]`) is not one of them: such a password is that of a

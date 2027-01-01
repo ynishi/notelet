@@ -73,9 +73,14 @@
 //! that was logged ([`state::Failures`]); `service status` shows them.
 //!
 //! A stopped file (conflict or held) is looked at again when its stat changes,
-//! from step 1, and otherwise ten minutes after the last look, when the note
-//! is only compared with it: **nothing is sent** then, and a note that has the
-//! file's body (someone put it by hand) is adopted. A conflict is resolved
+//! from step 1, and otherwise ten minutes after the last look
+//! ([`decide::on_review`]). For a conflict the note is only compared with the
+//! file: **nothing is sent**, and a note that has the file's body (someone put
+//! it by hand) is adopted. A held file is first checked again as in step 5, by
+//! the build that runs now. While a secret is still found it is treated like a
+//! conflict. Once none is found, what held it is gone and it is sent as in
+//! step 6, from the base it had before it stopped: a file that an earlier check
+//! held by mistake goes in without anyone touching it. A conflict is resolved
 //! with what is already there: `note_put { from_file, expected_version,
 //! on_conflict: "mark" }` and `note_restore`.
 //!

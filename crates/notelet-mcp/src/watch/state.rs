@@ -20,7 +20,9 @@
 //! The last round names what failed in it: path and reason for the first
 //! [`LISTED_FAILURES`], and the number of the rest ([`Failures`]). The format
 //! is still 1: a record without that list, as 0.12.0 wrote it, is read as a
-//! number of failures of which none is listed.
+//! number of failures of which none is listed. The other way does not always
+//! hold: a record whose `skipped` counts `nul` cannot be read by 0.12.0, which
+//! stops with an error.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
