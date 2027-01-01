@@ -5,9 +5,9 @@
 //! | variable | meaning | default |
 //! |---|---|---|
 //! | `NOTELET_DATABASE_URL` (or `DATABASE_URL`) | Postgres connection string | required, unless `NOTELET_REMOTE_URL` is set |
-//! | `NOTELET_REMOTE_URL` | MCP endpoint of another notelet (`http(s)://host/mcp`): `serve` and `stdio` use it as their store instead of Postgres (see [`crate::remote`]) | none |
-//! | `NOTELET_REMOTE_TOKEN` | bearer token presented to the remote; it selects the actor the remote records **and the space** the remote reaches for this process | none |
-//! | `NOTELET_REMOTE_TOKEN_FILE` | read that token from this file instead (wins over `NOTELET_REMOTE_TOKEN`; trailing newline stripped) | none |
+//! | `NOTELET_REMOTE_URL` | MCP endpoint of another notelet (`http(s)://host/mcp`): `serve` and `stdio` use it as their store instead of Postgres (see [`crate::remote`]), and `watch`, which needs it, sends to it (see [`crate::watch`]). `service install` needs it and writes it to the unit | none |
+//! | `NOTELET_REMOTE_TOKEN` | bearer token presented to the remote; it selects the actor the remote records **and the space** the remote reaches for this process. `service install` never writes it: it refuses a token given only here, and the unit unsets it | none |
+//! | `NOTELET_REMOTE_TOKEN_FILE` | read that token from this file instead (wins over `NOTELET_REMOTE_TOKEN`; trailing newline stripped). `service install` writes the path to the unit when set (it must be absolute), else the unit unsets it | none |
 //! | `NOTELET_LOCAL_CACHE` | `true` switches on the local cache of `stdio` with a remote store (see [`crate::local_cache`]): reads come from a local copy kept current by polling, and the copy is kept on disk under `$XDG_CACHE_HOME/notelet/<key>/` (else `$HOME/.cache`, on macOS `$HOME/Library/Caches`), `<key>` made from the remote URL **and the digest of the remote token** ([`cache_dir`]). Read only by `stdio` with `NOTELET_REMOTE_URL`, as a boolean: unset or empty is `false`, anything but `true` or `false` stops that start. No other command reads it | `false` |
 //! | `NOTELET_TOKENS` | credentials, one per client, separated by whitespace. With a **database** store an entry is `<space>/<actor>:<sha256 hex of the token>`: the space the token reaches (`[a-z0-9][a-z0-9-]{0,31}`, it must exist) and the actor written to `updated_by`. With a **remote** store an entry is `<actor>:<sha256 hex>`: the remote decides the space, so a space in an entry stops the start | none |
 //! | `NOTELET_TOKENS_FILE` | read the entries from this file instead (wins over `NOTELET_TOKENS`); same format | none |
@@ -20,8 +20,12 @@
 //! | `NOTELET_UI_SESSION_MAX_DAYS` | days after the first login at which a session ends whatever its use (the absolute limit); a whole number, at least `NOTELET_UI_SESSION_DAYS`. Read only when a secret is set | `30` |
 //! | `NOTELET_BIND` | `host:port` for `serve` | `127.0.0.1:8490` |
 //! | `NOTELET_ACTOR` | (same name rule as actors, checked at startup) `updated_by` for `NOTELET_TOKEN`, and for writes with no credential (`stdio`, `import`, a loopback `serve` without tokens) | `mcp` |
-//! | `NOTELET_FILE_ROOT` | an existing directory (checked by `serve` and `stdio` only) that `to_file` / `from_file` / `note_restore` names are relative to; setting it switches on local mode for `stdio`, and for a loopback `serve` that has a token (see [`crate::files`] and [`crate::server`]). It should be outside any repository checkout, since note bodies are private. Give an absolute path: the value is used as-is (`~` and `$HOME` are not expanded; a relative path is taken against the working directory of the process). Files under it do not record their space: **one root per client registration** | none: no file access |
-//! | `RUST_LOG` | log filter, read in `main` (`rmcp` is held at `info`, `sqlx` at `warn`, unless named) | `info` |
+//! | `NOTELET_FILE_ROOT` | an existing directory (checked by `serve`, `stdio` and `watch` only) that `to_file` / `from_file` / `note_restore` names are relative to; setting it switches on local mode for `stdio`, and for a loopback `serve` that has a token (see [`crate::files`] and [`crate::server`]). `watch` needs it: it sends the files under it (see [`crate::watch`]). It should be outside any repository checkout, since note bodies are private. Give an absolute path: the value is used as-is (`~` and `$HOME` are not expanded; a relative path is taken against the working directory of the process). Files under it do not record their space: **one root per client registration**. `service install` needs it, absolute, and writes it to the unit | none: no file access |
+//! | `XDG_STATE_HOME` | where `watch` keeps its record (see [`crate::watch::state`]). `service install` writes it to the unit when set, else the unit unsets it | `$HOME/.local/state` |
+//! | `RUST_LOG` | log filter, read in `main` (`rmcp` is held at `info`, `sqlx` at `warn`, unless named). `service install` writes it to the unit when set, else the unit unsets it | `info` |
+//!
+//! The unit of `service install` always unsets `DATABASE_URL`,
+//! `NOTELET_DATABASE_URL` and `NOTELET_SPACE` as well (see [`crate::service`]).
 //!
 //! # The store decides what a token may carry
 //!
@@ -68,7 +72,7 @@
 //!
 //! With `NOTELET_REMOTE_URL` set there is no database: startup fails if a
 //! database URL is set as well (two stores is a mistake, not a preference),
-//! and only `serve` and `stdio` run. A global `DATABASE_URL` counts as a
+//! and only `serve`, `stdio` and `watch` run. A global `DATABASE_URL` counts as a
 //! database URL, so it makes a remote start refuse; `NOTELET_DATABASE_URL=`
 //! set to empty takes precedence over it and masks it (empty is unset). The
 //! remote token variables are read only when `NOTELET_REMOTE_URL` is set.
@@ -296,8 +300,8 @@ impl Backend {
             Self::Database(db) => Ok(db.url.as_str()),
             Self::Remote { .. } => anyhow::bail!(
                 "`{command}` needs the database, but NOTELET_REMOTE_URL is set \
-                 (unset it and set NOTELET_DATABASE_URL; only `serve` and `stdio` \
-                 can use a remote)"
+                 (unset it and set NOTELET_DATABASE_URL; only `serve`, `stdio` and \
+                 `watch` can use a remote)"
             ),
         }
     }
@@ -586,7 +590,7 @@ fn resolve_backend(raw: Raw) -> anyhow::Result<Backend> {
         }
         (None, None) => anyhow::bail!(
             "NOTELET_DATABASE_URL (or DATABASE_URL) is required \
-             (or NOTELET_REMOTE_URL for `serve` and `stdio`)"
+             (or NOTELET_REMOTE_URL for `serve`, `stdio` and `watch`)"
         ),
     }
 }
@@ -618,8 +622,8 @@ pub struct Config {
 impl Config {
     /// Fail unless `NOTELET_FILE_ROOT`, when set, names an existing
     /// directory (a typo must not quietly turn the feature off or point it
-    /// somewhere else). Called for `serve` and `stdio` only; the value is
-    /// not echoed.
+    /// somewhere else). Called for `serve`, `stdio` and `watch` only; the
+    /// value is not echoed.
     pub fn check_file_root(&self) -> anyhow::Result<()> {
         if let Some(root) = &self.file_root {
             anyhow::ensure!(
@@ -712,7 +716,7 @@ impl Config {
 /// used as-is (`~` and `$HOME` are not expanded, so give an absolute path; a
 /// relative one is taken against the working directory of the process). Whether the
 /// directory exists is checked by [`Config::check_file_root`], which only
-/// `serve` and `stdio` call, so a stale value does not stop `migrate`,
+/// `serve`, `stdio` and `watch` call, so a stale value does not stop `migrate`,
 /// `import`, `export` or `space`.
 fn resolve_file_root(raw: Option<String>) -> Option<PathBuf> {
     raw.filter(|r| !r.is_empty()).map(PathBuf::from)

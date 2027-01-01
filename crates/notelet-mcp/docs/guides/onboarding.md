@@ -41,6 +41,10 @@ When the operator sets `NOTELET_FILE_ROOT` (an existing directory, outside any r
 - `note_put { path, from_file: "work/doc.md", expected_version }` reads the new body from the file (give exactly one of `body` and `from_file`). Locking is unchanged; compare the answer's `sha256` with the file's.
 - When the put loses the lock, `on_conflict: "mark"` rewrites the file in git's marker form with line counts: `ours` is your file, `base` the version you read (when `note_history` still has it), `theirs` the current body. `note_restore { file, source: "ours" | "theirs" | "base" }` turns it back into one side, byte for byte, and answers `expected_version` (the theirs version, for the next put) and `section_version`. A file with notelet's own header lines is never put. See `notelet://guides/locking`.
 
+The operator may also run `notelet-mcp watch`, which puts chosen files under the file root to the note of the same relative path by itself (for example those matching `notes/*/drafts/*`), about 90 seconds after their last change. Do not `note_put` such a file by hand as well: whichever comes second gets a conflict. `watch` never overwrites a note that changed since it last sent the file, and never deletes one. A file it reports as a conflict is resolved as in `notelet://guides/locking`.
+
+On Linux (systemd) only, the operator may keep `watch` running as a user service (`notelet-mcp service install --name <name> -- <watch arguments>`); `notelet-mcp service status` says whether it runs and lists the files that are stopped.
+
 ## Which space you are in
 
 Notes live in a **space**: a named, closed set of notes. Everything you read

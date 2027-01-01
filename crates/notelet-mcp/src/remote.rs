@@ -2,7 +2,8 @@
 //! reached through its MCP tools over streamable HTTP. With it `serve` and
 //! `stdio` run with no database: a local process (a laptop's stdio server,
 //! say) keeps its own guides, browser view and token table and forwards
-//! every read and write to a hosted instance.
+//! every read and write to a hosted instance. `watch` ([`crate::watch`]) has
+//! no other store: it sends files to such an instance.
 //!
 //! Each port method is the remote tool of the same meaning, with the
 //! parameter and result shapes of [`crate::server`] (`get` / `get_view` ->
@@ -61,7 +62,9 @@
 //! from a background task instead (and from any call that finds no connection), so
 //! the process starts at once and a connect that fails is retried with a
 //! back-off; the cache then answers reads from its mirror and uses this
-//! adapter for writes, `history` and the polling.
+//! adapter for writes, `history` and the polling. `watch` calls `connect`
+//! inside its loop: an unreachable remote is tried again at its next round (an
+//! error with `--once` or `--dry-run`), and a refused token ends it.
 //!
 //! Neither rmcp nor its default HTTP client has a timeout, so there is one
 //! here: [`REMOTE_TIMEOUT`] (30 s, not configurable) bounds the connect
@@ -460,6 +463,27 @@ fn is_unknown_tool(cause: &(dyn std::error::Error + 'static)) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a failed [`RemoteNoteRepo::connect`] is the remote refusing the
+/// token (HTTP 401 or 403), which no later try repairs, as opposed to a remote
+/// that cannot be reached. rmcp gives a 401 without `WWW-Authenticate`, which
+/// is what notelet answers, only as text, so the text is matched; a test pins
+/// it against a real server.
+pub(crate) fn token_refused(error: &CoreError) -> bool {
+    let CoreError::Storage(cause) = error else {
+        return false;
+    };
+    let Some(rmcp::service::ClientInitializeError::TransportError { error, .. }) =
+        cause.downcast_ref::<rmcp::service::ClientInitializeError>()
+    else {
+        return false;
+    };
+    let text = error.error.to_string();
+    text.contains("HTTP 401")
+        || text.contains("HTTP 403")
+        || text == "Auth required"
+        || text == "Insufficient scope"
 }
 
 /// The JSON a successful result carries: its first text block parsed, else
@@ -1496,6 +1520,13 @@ mod tests {
             .expect("must fail");
         assert!(matches!(err, CoreError::Storage(_)), "{err:?}");
         assert!(!err.chain().to_string().contains("wrong"));
+        assert!(token_refused(&err), "{err:?}");
+        // nothing listens on port 1: not the token's fault
+        let gone = RemoteNoteRepo::connect("http://127.0.0.1:1/mcp", Some(TOKEN))
+            .await
+            .err()
+            .expect("must fail");
+        assert!(!token_refused(&gone), "{gone:?}");
     }
 
     #[tokio::test]

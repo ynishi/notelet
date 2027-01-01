@@ -219,7 +219,10 @@
 //!
 //! The local file projection in `notelet-mcp` (`to_file`, `from_file` and the
 //! conflict file) is an I/O variant of get/put, not a model object, in the
-//! same way as `/ui`: the core knows nothing of it.
+//! same way as `/ui`: the core knows nothing of it. The same holds for
+//! `notelet-mcp watch`, which puts files to their notes as they change: the
+//! record of what it last sent is its own, on the machine that runs it, and
+//! the model here does not change for it.
 
 #[cfg(test)]
 mod contract_tests;
