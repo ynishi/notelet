@@ -531,7 +531,7 @@ mod tests {
             path: notelet_core::NotePath::parse("n/a.md").unwrap(),
             body: body.into(),
             version: 3,
-            updated_at: chrono::Utc::now(),
+            updated_at: jiff::Timestamp::now(),
             updated_by: "t".into(),
         };
         let refs = sections(body);

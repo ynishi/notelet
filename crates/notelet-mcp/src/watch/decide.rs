@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use notelet_core::{Note, Space};
 
 use super::secret::SecretKind;
@@ -19,8 +19,9 @@ use super::state::{Base, Conflict, Entry, Stat, Why};
 pub const RECHECK: Duration = Duration::from_secs(600);
 
 /// Whether [`RECHECK`] has passed since `since`.
-fn rested(since: DateTime<Utc>, now: DateTime<Utc>) -> bool {
-    (now - since).to_std().is_ok_and(|passed| passed >= RECHECK)
+fn rested(since: Timestamp, now: Timestamp) -> bool {
+    // a negative span, `since` ahead of `now`, is not a `Duration`
+    Duration::try_from(now.duration_since(since)).is_ok_and(|passed| passed >= RECHECK)
 }
 
 /// What to do with a file, knowing only its stat and its record.
@@ -45,10 +46,10 @@ pub enum BeforeRead {
 pub fn before_read(
     entry: Option<&Entry>,
     stat: Stat,
-    now: DateTime<Utc>,
+    now: Timestamp,
     settle: Duration,
 ) -> BeforeRead {
-    let now_ns = now.timestamp_nanos_opt().unwrap_or(i64::MAX);
+    let now_ns = i64::try_from(now.as_nanosecond()).unwrap_or(i64::MAX);
     // a file dated ahead of the clock would otherwise wait until that date
     let changed_ns = if stat.modified_ns > now_ns {
         stat.changed_ns
@@ -163,7 +164,7 @@ pub struct Refusal {
     /// The stat of the file that was refused.
     pub stat: Stat,
     /// When it was refused.
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     /// The reason as it was logged: a round that does not send the file again
     /// still names it.
     pub reason: String,
@@ -171,7 +172,7 @@ pub struct Refusal {
 
 /// Whether a file is not sent again yet: it has the stat that was refused, and
 /// that was less than [`RECHECK`] ago.
-pub fn held_back(refusal: Option<&Refusal>, stat: Stat, now: DateTime<Utc>) -> bool {
+pub fn held_back(refusal: Option<&Refusal>, stat: Stat, now: Timestamp) -> bool {
     refusal.is_some_and(|r| r.stat == stat && !rested(r.at, now))
 }
 

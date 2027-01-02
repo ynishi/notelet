@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use jiff::Timestamp;
 use tokio::sync::Mutex;
 
 use crate::domain::{
@@ -368,7 +368,7 @@ impl NoteRepo for MemoryNoteRepo {
                 path: path.clone(),
                 body: body.to_string(),
                 version: g.first_version(self.space, path),
-                updated_at: Utc::now(),
+                updated_at: Timestamp::now(),
                 updated_by: by.to_string(),
             },
             (Some(_), Some(cur)) => {
@@ -378,7 +378,7 @@ impl NoteRepo for MemoryNoteRepo {
                     path: path.clone(),
                     body: body.to_string(),
                     version,
-                    updated_at: Utc::now(),
+                    updated_at: Timestamp::now(),
                     updated_by: by.to_string(),
                 }
             }
@@ -420,7 +420,7 @@ impl NoteRepo for MemoryNoteRepo {
                 path: path.clone(),
                 body: String::new(),
                 version: start,
-                updated_at: Utc::now(),
+                updated_at: Timestamp::now(),
                 updated_by: by.to_string(),
             });
         if !entry.body.is_empty() && !entry.body.ends_with('\n') {
@@ -428,7 +428,7 @@ impl NoteRepo for MemoryNoteRepo {
         }
         entry.body.push_str(text);
         entry.version += 1;
-        entry.updated_at = Utc::now();
+        entry.updated_at = Timestamp::now();
         entry.updated_by = by.to_string();
         Ok(entry.clone())
     }

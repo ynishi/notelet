@@ -23,6 +23,10 @@
 //! number of failures of which none is listed. The other way does not always
 //! hold: a record whose `skipped` counts `nul` cannot be read by 0.12.0, which
 //! stops with an error.
+//!
+//! Times are RFC 3339 strings ending in `Z`, with no trailing zeros in the
+//! fraction of a second. A record that has the fraction with 0, 3, 6 or 9
+//! digits, as 0.13 wrote it, is read the same.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -31,7 +35,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use notelet_core::{NotePath, Space, SpaceId, SpaceName};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -100,7 +104,7 @@ pub enum Entry {
         stat: Stat,
         why: Why,
         /// When the note was last looked at.
-        checked_at: DateTime<Utc>,
+        checked_at: Timestamp,
     },
 }
 
@@ -222,7 +226,7 @@ impl Tally {
 /// The result of the last round that was written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LastRound {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     pub tally: Tally,
 }
 
@@ -274,7 +278,7 @@ struct SpaceWire {
 
 #[derive(Serialize, Deserialize)]
 struct LastRoundWire {
-    at: DateTime<Utc>,
+    at: Timestamp,
     created: u64,
     replaced: u64,
     adopted: u64,
@@ -396,7 +400,7 @@ enum EntryWire {
         base: Option<BaseWire>,
         stat: StatWire,
         why: WhyWire,
-        checked_at: DateTime<Utc>,
+        checked_at: Timestamp,
     },
 }
 

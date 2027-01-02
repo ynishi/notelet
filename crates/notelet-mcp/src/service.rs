@@ -896,14 +896,15 @@ fn record_of(spec: &UnitSpec, home: Option<&OsStr>) -> anyhow::Result<(PathBuf, 
     Ok((file.path().to_path_buf(), record))
 }
 
-/// What the record says of the last round that was recorded.
+/// What the record says of the last round that was recorded. Its time is
+/// printed as RFC 3339 in UTC ending in `Z`.
 fn last_round(service: &str, file: &Path, record: &Record, out: &mut dyn Write) -> io::Result<()> {
     match &record.last {
         None => writeln!(out, "  last round: none yet")?,
         Some(last) => writeln!(
             out,
             "  last round: {} (created {}, replaced {}, adopted {}, failed {})",
-            last.at.to_rfc3339(),
+            last.at,
             last.tally.created,
             last.tally.replaced,
             last.tally.adopted,
