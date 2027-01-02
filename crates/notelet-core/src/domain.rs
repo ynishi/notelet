@@ -1,7 +1,12 @@
 //! Value types. Validation lives here so that every adapter and transport
 //! sees the same rules; nothing in this module performs I/O.
+//!
+//! Times are [`jiff::Timestamp`]. Serialized, one is an RFC 3339 string in
+//! UTC ending in `Z`, with no trailing zeros in the fraction of a second.
+//! 0.13 wrote the fraction with 0, 3, 6 or 9 digits; both forms are read.
 
-use chrono::{DateTime, Utc};
+use jiff::tz::Offset;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
@@ -210,7 +215,7 @@ pub struct Note {
     pub path: NotePath,
     pub body: String,
     pub version: i64,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     pub updated_by: String,
 }
 
@@ -219,7 +224,7 @@ pub struct Note {
 pub struct NoteMeta {
     pub path: NotePath,
     pub version: i64,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     pub updated_by: String,
     /// Body length in bytes (UTF-8).
     pub size: i64,
@@ -233,7 +238,7 @@ pub struct NoteMeta {
 pub struct WriteOutcome {
     pub path: NotePath,
     pub version: i64,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     /// Body length in bytes (UTF-8) after the write.
     pub size: i64,
     /// Hex SHA-256 of the body after the write.
@@ -601,7 +606,7 @@ pub struct NoteView {
     pub path: NotePath,
     pub body: String,
     pub version: i64,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     pub updated_by: String,
     /// Body length in bytes (UTF-8) of the whole note, not of `body`.
     pub size: i64,
@@ -640,7 +645,7 @@ impl NoteView {
 pub struct RevisionMeta {
     pub path: NotePath,
     pub version: i64,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     pub updated_by: String,
     /// Body length in bytes (UTF-8).
     pub size: i64,
@@ -658,7 +663,7 @@ pub struct Revision {
     pub path: NotePath,
     pub version: i64,
     pub body: String,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
     pub updated_by: String,
 }
 
@@ -667,7 +672,7 @@ pub struct Revision {
 pub struct SearchHit {
     pub path: NotePath,
     pub snippet: String,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 /// One entry of a dump: path and full body.
@@ -766,7 +771,7 @@ impl Op {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilterValue {
     Text(String),
-    Time(DateTime<Utc>),
+    Time(Timestamp),
 }
 
 /// One predicate of a listing: `field op value`. Predicates are ANDed.
@@ -794,17 +799,99 @@ impl Filter {
                         "like / ilike do not apply to updated_at".into(),
                     ));
                 }
-                let t = DateTime::parse_from_rfc3339(value).map_err(|e| {
+                let t = rfc3339(value).map_err(|e| {
                     CoreError::InvalidFilter(format!(
                         "updated_at value {value:?} is not RFC 3339: {e}"
                     ))
                 })?;
-                FilterValue::Time(t.with_timezone(&Utc))
+                FilterValue::Time(t)
             }
             Field::Path | Field::UpdatedBy => FilterValue::Text(value.to_string()),
         };
         Ok(Self { field, op, value })
     }
+}
+
+/// The instant an `updated_at` filter value names. This is the one place that
+/// decides whether a received string is a time.
+///
+/// Accepted, all ASCII and with nothing before or after: `YYYY-MM-DD`, then
+/// `T`, `t` or a space, `hh:mm:ss`, optionally `.` and one or more digits,
+/// then `Z`, `z` or `+hh:mm` / `-hh:mm` with hours up to 23 and minutes up to
+/// 59. A date or time that is not on the calendar is refused.
+///
+/// - Digits of the fraction past the ninth are dropped.
+/// - A leap second (`:60`) is read as `:59`: [`Timestamp`] has no leap
+///   seconds.
+/// - An instant outside the range of [`Timestamp`] becomes the nearer end of
+///   it ([`Timestamp::MAX`] is `9999-12-30T22:00:00.999999999Z`).
+fn rfc3339(value: &str) -> Result<Timestamp, String> {
+    const DATE_TIME: &[u8] = b"0000-00-00T00:00:00";
+    let misshaped = || "expected YYYY-MM-DDThh:mm:ss[.digits] then Z or +hh:mm".to_string();
+
+    let (date_time, rest) = value
+        .as_bytes()
+        .split_at_checked(DATE_TIME.len())
+        .ok_or_else(misshaped)?;
+    if !has_shape(date_time, DATE_TIME) {
+        return Err(misshaped());
+    }
+    let (fraction, zone) = match rest.split_first() {
+        Some((b'.', after)) => {
+            let digits = after.iter().take_while(|c| c.is_ascii_digit()).count();
+            if digits == 0 {
+                return Err(misshaped());
+            }
+            (digits, &after[digits..])
+        }
+        _ => (0, rest),
+    };
+    let offset = match zone {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), clock @ ..] if has_shape(clock, b"00:00") => {
+            let two =
+                |at: usize| i32::from(clock[at] - b'0') * 10 + i32::from(clock[at + 1] - b'0');
+            let (hours, minutes) = (two(0), two(3));
+            if hours > 23 || minutes > 59 {
+                return Err("offset out of range".to_string());
+            }
+            let seconds = hours * 3600 + minutes * 60;
+            if *sign == b'-' {
+                -seconds
+            } else {
+                seconds
+            }
+        }
+        _ => return Err(misshaped()),
+    };
+
+    // The local date and time, with the `.` and at most nine digits of the
+    // fraction; everything up to here is ASCII, so the cut is on a character.
+    let end = match fraction {
+        0 => DATE_TIME.len(),
+        digits => DATE_TIME.len() + 1 + digits.min(9),
+    };
+    let local: jiff::civil::DateTime = value[..end]
+        .parse()
+        .map_err(|e: jiff::Error| e.to_string())?;
+    let offset = Offset::from_seconds(offset).map_err(|e| e.to_string())?;
+    // The only way this conversion fails is an instant out of range.
+    Ok(match offset.to_timestamp(local) {
+        Ok(instant) => instant,
+        Err(_) if local.year() > 0 => Timestamp::MAX,
+        Err(_) => Timestamp::MIN,
+    })
+}
+
+/// Whether `text` is `shape` byte by byte: `0` in the shape stands for a
+/// digit, `T` for `T`, `t` or a space, and every other byte for itself.
+fn has_shape(text: &[u8], shape: &[u8]) -> bool {
+    text.len() == shape.len()
+        && text.iter().zip(shape).all(|(&c, &s)| match s {
+            b'0' => c.is_ascii_digit(),
+            b'T' => matches!(c, b'T' | b't' | b' '),
+            _ => c == s,
+        })
 }
 
 /// Paging for listings: a limit and a keyset cursor.
@@ -1281,7 +1368,7 @@ mod tests {
             path: NotePath::parse("n/a.md").unwrap(),
             body: "a\nb\nc\n".into(),
             version: 3,
-            updated_at: Utc::now(),
+            updated_at: Timestamp::now(),
             updated_by: "t".into(),
         };
         let whole = NoteView::of(note.clone(), &Excerpt::whole()).unwrap();
@@ -1300,7 +1387,7 @@ mod tests {
             path: NotePath::parse("n/a.md").unwrap(),
             body: body.into(),
             version: 1,
-            updated_at: Utc::now(),
+            updated_at: Timestamp::now(),
             updated_by: "t".into(),
         }
     }
@@ -1733,6 +1820,77 @@ mod tests {
         assert!(Filter::parse("updated_at", "gt", "yesterday").is_err());
         assert!(Filter::parse("body", "eq", "x").is_err());
         assert!(Filter::parse("path", "contains", "x").is_err());
+    }
+
+    fn time_of(value: &str) -> Timestamp {
+        match Filter::parse("updated_at", "eq", value).unwrap().value {
+            FilterValue::Time(t) => t,
+            other => panic!("{value:?} gave {other:?}"),
+        }
+    }
+
+    #[test]
+    fn filter_reads_rfc_3339_times() {
+        // 2026-01-01T00:00:00Z
+        const NEW_YEAR: i64 = 1_767_225_600;
+        for (value, nanos) in [
+            ("2026-01-01T00:00:00Z", 0),
+            ("2026-01-01T00:00:00z", 0),
+            ("2026-01-01t00:00:00Z", 0),
+            ("2026-01-01 00:00:00Z", 0),
+            ("2026-01-01T09:00:00+09:00", 0),
+            ("2025-12-31T15:00:00-09:00", 0),
+            ("2026-01-01T00:00:00.123Z", 123_000_000),
+            ("2026-01-01T00:00:00.123456Z", 123_456_000),
+            ("2026-01-01T00:00:00.123456789Z", 123_456_789),
+            ("2026-01-01T00:00:00.1234567899Z", 123_456_789),
+        ] {
+            assert_eq!(
+                time_of(value),
+                Timestamp::constant(NEW_YEAR, nanos),
+                "{value:?}"
+            );
+        }
+        assert_eq!(time_of("9999-12-31T23:59:59Z"), Timestamp::MAX);
+        // the leap second is read as the second before it
+        assert_eq!(
+            time_of("2026-12-31T23:59:60Z"),
+            Timestamp::constant(1_798_761_599, 0)
+        );
+    }
+
+    #[test]
+    fn filter_refuses_what_is_not_rfc_3339() {
+        for value in [
+            "2026-01-01T00:00:00",
+            "2026-01-01",
+            "",
+            "2026-01-01T00:00Z",
+            "2026-01-01T00Z",
+            "20260101T000000Z",
+            "2026-01-01T000000Z",
+            "2026-01-01T00:00:00+09",
+            "2026-01-01T00:00:00+0900",
+            "2026-01-01T00:00:00+09:00:30",
+            "2026-01-01T00:00:00+24:30",
+            "2026-01-01T00:00:00+09:60",
+            // U+2212, a minus sign that is not the ASCII one
+            "2026-01-01T00:00:00\u{2212}09:00",
+            "2026-01-01T00:00:00,5Z",
+            "2026-01-01T00:00:00Z[UTC]",
+            "2026-01-01T00:00:00+00:00[UTC]",
+            "2026-01-01T00:00:00Z[u-ca=iso8601]",
+            "+002026-01-01T00:00:00Z",
+            "-000001-01-01T00:00:00Z",
+        ] {
+            assert!(
+                matches!(
+                    Filter::parse("updated_at", "gte", value),
+                    Err(CoreError::InvalidFilter(_))
+                ),
+                "{value:?}"
+            );
+        }
     }
 
     #[test]

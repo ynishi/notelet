@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use chrono::DateTime;
+use jiff::Timestamp;
 use notelet_core::{NotePath, Space, SpaceId, SpaceName};
 
 use super::*;
@@ -132,7 +132,7 @@ fn write_record(env: &ShellEnv, created: u64) {
     let record = Record {
         sent: None,
         last: Some(LastRound {
-            at: DateTime::from_timestamp(0, 0).unwrap(),
+            at: Timestamp::UNIX_EPOCH,
             tally: Tally {
                 created,
                 skipped: BTreeMap::new(),
@@ -387,7 +387,7 @@ fn status_lists_what_is_stopped() {
             size: 0,
         },
         why,
-        checked_at: DateTime::from_timestamp(0, 0).unwrap(),
+        checked_at: Timestamp::UNIX_EPOCH,
     };
     let record = Record {
         sent: Some(SpaceRecord {
@@ -409,7 +409,7 @@ fn status_lists_what_is_stopped() {
             ]),
         }),
         last: Some(LastRound {
-            at: DateTime::from_timestamp(0, 0).unwrap(),
+            at: Timestamp::UNIX_EPOCH,
             tally: Tally {
                 space_changed: true,
                 ..Tally::default()
@@ -443,7 +443,7 @@ fn status_lists_what_failed() {
     let record = Record {
         sent: None,
         last: Some(LastRound {
-            at: DateTime::from_timestamp(0, 0).unwrap(),
+            at: Timestamp::UNIX_EPOCH,
             tally: Tally {
                 failures,
                 ..Tally::default()

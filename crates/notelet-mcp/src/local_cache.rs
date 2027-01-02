@@ -238,7 +238,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use notelet_core::domain::{DumpEntry, Field, Filter, FilterValue, Op};
 use notelet_core::{
     CoreError, Excerpt, Listing, Note, NoteMeta, NotePath, NoteRepo, NoteView, Page, PageOut,
@@ -474,7 +474,7 @@ struct Pass {
 #[derive(Default)]
 struct State {
     /// Highest `updated_at` a listing has returned.
-    hw: Option<DateTime<Utc>>,
+    hw: Option<Timestamp>,
     /// Successful passes so far.
     polls: u64,
     pass: Option<Pass>,
@@ -957,13 +957,17 @@ impl LocalCache {
         &self,
         remote: &Arc<dyn NoteRepo>,
         full: bool,
-        hw: Option<DateTime<Utc>>,
-    ) -> Result<Option<DateTime<Utc>>, CoreError> {
+        hw: Option<Timestamp>,
+    ) -> Result<Option<Timestamp>, CoreError> {
         let filters = match (full, hw) {
             (false, Some(hw)) => vec![Filter {
                 field: Field::UpdatedAt,
                 op: Op::Gte,
-                value: FilterValue::Time(hw - chrono::Duration::seconds(OVERLAP_SECS)),
+                // it can only fail below the first `Timestamp`: stop there
+                value: FilterValue::Time(
+                    hw.checked_sub(SignedDuration::from_secs(OVERLAP_SECS))
+                        .unwrap_or(Timestamp::MIN),
+                ),
             }],
             _ => Vec::new(),
         };
@@ -1723,7 +1727,7 @@ mod tests {
             vec![Filter {
                 field: Field::UpdatedAt,
                 op: Op::Gte,
-                value: FilterValue::Time(hw - chrono::Duration::seconds(60)),
+                value: FilterValue::Time(hw - SignedDuration::from_secs(60)),
             }],
             "hw is the remote's, minus 60 s"
         );

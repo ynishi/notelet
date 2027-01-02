@@ -229,7 +229,7 @@ mod tests {
                 path: p(path),
                 body: path.into(),
                 version,
-                updated_at: chrono::Utc::now(),
+                updated_at: jiff::Timestamp::now(),
                 updated_by: "t".into(),
             });
         }
@@ -307,9 +307,9 @@ mod tests {
                 Filter::parse("updated_by", "eq", "bob").unwrap(),
                 Filter::parse("path", "like", "a/%").unwrap(),
             ],
-            vec![Filter::parse("updated_at", "gte", &times[2].to_rfc3339()).unwrap()],
-            vec![Filter::parse("updated_at", "lt", &times[2].to_rfc3339()).unwrap()],
-            vec![Filter::parse("updated_at", "eq", &times[3].to_rfc3339()).unwrap()],
+            vec![Filter::parse("updated_at", "gte", &times[2].to_string()).unwrap()],
+            vec![Filter::parse("updated_at", "lt", &times[2].to_string()).unwrap()],
+            vec![Filter::parse("updated_at", "eq", &times[3].to_string()).unwrap()],
         ];
         for prefix in ["", "a/", "a/s", "b", "zz"] {
             for limit in [1, 2, 3, 1000] {

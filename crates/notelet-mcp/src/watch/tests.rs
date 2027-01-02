@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use notelet_core::{
     CoreError, Excerpt, Filter, Listing, MemoryNoteRepo, Note, NotePath, NoteRepo, NoteService,
     NoteView, Page, PageOut, PrefixProbe, PutResult, Revision, RevisionMeta, SearchHit, Space,
@@ -242,8 +242,8 @@ fn ctx(root: &Path, dry_run: bool, settle: Duration) -> Ctx {
 }
 
 /// A time at which every file of the test has settled.
-fn later(minutes: i64) -> DateTime<Utc> {
-    Utc::now() + chrono::Duration::minutes(60 + minutes)
+fn later(minutes: i64) -> Timestamp {
+    Timestamp::now() + SignedDuration::from_mins(60 + minutes)
 }
 
 struct Fixture {
@@ -317,7 +317,7 @@ impl Fixture {
 
     /// Record `rel`, as it is now, as held since a look at `at`, whatever
     /// its body: what an earlier check can leave behind.
-    fn hold(&self, rel: &str, base: Option<Base>, at: DateTime<Utc>) {
+    fn hold(&self, rel: &str, base: Option<Base>, at: Timestamp) {
         let mut record = self.record();
         let sent = record.sent.get_or_insert_with(|| SpaceRecord {
             space: space(1),
@@ -340,7 +340,7 @@ impl Fixture {
     async fn round_on(
         &self,
         target: &MemoryTarget,
-        now: DateTime<Utc>,
+        now: Timestamp,
         dry_run: bool,
     ) -> (RoundEnd, String) {
         let file = self.record_file();
@@ -366,7 +366,7 @@ impl Fixture {
         (end, String::from_utf8(out).unwrap())
     }
 
-    async fn round(&self, now: DateTime<Utc>) {
+    async fn round(&self, now: Timestamp) {
         let target = MemoryTarget::new(self.repo.clone(), 1);
         let (end, _) = self.round_on(&target, now, false).await;
         assert!(matches!(end, RoundEnd::Done), "{end:?}");
@@ -475,7 +475,7 @@ async fn an_unsettled_file_waits_and_a_settled_one_is_sent() {
     let f = Fixture::new("settle");
     f.write("docs/a.md", "one\n");
     // its ctime is this moment
-    f.round(Utc::now()).await;
+    f.round(Timestamp::now()).await;
     assert_eq!(f.repo.calls(), (0, 0, 0));
     assert!(f.record().sent.unwrap().paths.is_empty());
 
@@ -551,8 +551,8 @@ fn a_file_that_changes_while_it_is_read_is_left_to_a_later_round() {
 
 #[test]
 fn an_mtime_ahead_of_the_clock_does_not_hold_a_file_back() {
-    let now = Utc::now();
-    let now_ns = now.timestamp_nanos_opt().unwrap();
+    let now = Timestamp::now();
+    let now_ns = i64::try_from(now.as_nanosecond()).unwrap();
     let hour = 3_600_000_000_000;
     let stat = |changed_ns| Stat {
         modified_ns: now_ns + hour,
@@ -702,7 +702,7 @@ fn reconcile_adopts_the_same_body_only() {
         path: NotePath::parse("docs/a.md").unwrap(),
         body: "one\n".into(),
         version: 4,
-        updated_at: Utc::now(),
+        updated_at: Timestamp::now(),
         updated_by: "t".into(),
     };
     assert_eq!(
@@ -1299,6 +1299,44 @@ fn a_record_written_by_0_12_0_is_read_with_its_states_and_numbers() {
     assert_eq!(f.record(), record);
 }
 
+#[test]
+fn the_times_of_a_record_written_by_0_13_are_read() {
+    let f = Fixture::new("record-0-13");
+    // the fraction as 0.13 wrote it (0, 3, 6 or 9 digits, `Z`), and `+00:00`
+    let stopped = |path: &str, checked_at: &str| {
+        format!(
+            r#""{path}":{{"state":"stopped","base":null,"stat":{{"modified_ns":0,"changed_ns":0,"size":0}},"why":{{"kind":"unresolved"}},"checked_at":"{checked_at}"}}"#
+        )
+    };
+    let paths = [
+        stopped("docs/0.md", "2026-01-02T03:04:05Z"),
+        stopped("docs/3.md", "2026-01-02T03:04:05.120Z"),
+        stopped("docs/6.md", "2026-01-02T03:04:05.123400Z"),
+        stopped("docs/9.md", "2026-01-02T03:04:05.123456789+00:00"),
+    ]
+    .join(",");
+    let old = format!(
+        r#"{{"format":1,"space":{{"id":1,"name":"alpha"}},"paths":{{{paths}}},"last_round":{{"at":"2026-01-02T03:04:05.123456789Z","created":0,"replaced":0,"adopted":0,"skipped":{{}},"failed":0,"space_changed":false}}}}"#
+    );
+    std::fs::write(f.record_file().path(), old).unwrap();
+
+    let record = f.record();
+    let at = |nanos| Timestamp::constant(1_767_323_045, nanos);
+    for (path, nanos) in [
+        ("docs/0.md", 0),
+        ("docs/3.md", 120_000_000),
+        ("docs/6.md", 123_400_000),
+        ("docs/9.md", 123_456_789),
+    ] {
+        let entry = record.entry(&NotePath::parse(path).unwrap());
+        assert!(
+            matches!(entry, Some(Entry::Stopped { checked_at, .. }) if *checked_at == at(nanos)),
+            "{path}: {entry:?}"
+        );
+    }
+    assert_eq!(record.last.unwrap().at, at(123_456_789));
+}
+
 // --- the record in time -----------------------------------------------------
 
 #[tokio::test]
@@ -1328,9 +1366,9 @@ async fn a_round_that_changes_nothing_writes_its_time_once_in_ten_minutes() {
     let quiet = later(1);
     f.round(quiet).await;
     assert_eq!(written(), quiet);
-    f.round(quiet + chrono::Duration::minutes(1)).await;
+    f.round(quiet + SignedDuration::from_mins(1)).await;
     assert_eq!(written(), quiet, "nothing changed: not written");
-    let due = quiet + chrono::Duration::minutes(10);
+    let due = quiet + SignedDuration::from_mins(10);
     f.round(due).await;
     assert_eq!(written(), due);
 }

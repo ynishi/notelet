@@ -38,16 +38,21 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::PathBuf;
 
+use jiff::Timestamp;
 use notelet_core::Note;
 use serde::{Deserialize, Serialize};
 
 /// What `notes.json` holds.
+///
+/// Times are RFC 3339 strings ending in `Z`, with no trailing zeros in the
+/// fraction of a second. A file that has the fraction with 0, 3, 6 or 9
+/// digits, as 0.13 wrote it, is read the same.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Snapshot {
     /// The highest `updated_at` a listing of the remote had returned when the
     /// snapshot was taken (`None` before the first listing). Polling resumes
     /// from it.
-    pub hw: Option<chrono::DateTime<chrono::Utc>>,
+    pub hw: Option<Timestamp>,
     /// The space the notes are of, as the remote reported it. `None` for a
     /// snapshot written before spaces existed (0.8): the notes may be of any
     /// space, so they are not used.
@@ -226,7 +231,7 @@ mod tests {
 
     fn snapshot() -> Snapshot {
         Snapshot {
-            hw: Some(chrono::Utc::now()),
+            hw: Some(Timestamp::now()),
             space: Some(SnapshotSpace {
                 id: 7,
                 name: "alpha".into(),
@@ -235,7 +240,7 @@ mod tests {
                 path: NotePath::parse("n/a.md").unwrap(),
                 body: "body".into(),
                 version: 3,
-                updated_at: chrono::Utc::now(),
+                updated_at: Timestamp::now(),
                 updated_by: "t".into(),
             }],
         }
@@ -263,6 +268,35 @@ mod tests {
         drop(first);
         drop(second);
         assert!(DiskCache::open(dir).unwrap().is_writer());
+    }
+
+    #[test]
+    fn a_snapshot_written_by_0_13_is_read() {
+        let tmp = TempDir::new("times-old");
+        std::fs::create_dir_all(&tmp.0).unwrap();
+        // the fraction as 0.13 wrote it (0, 3, 6 or 9 digits, `Z`), and `+00:00`
+        std::fs::write(
+            tmp.0.join("notes.json"),
+            concat!(
+                r#"{"hw":"2026-01-02T03:04:05.123456789Z","notes":["#,
+                r#"{"path":"a/0.md","body":"","version":1,"updated_at":"2026-01-02T03:04:05Z","updated_by":"t"},"#,
+                r#"{"path":"a/3.md","body":"","version":1,"updated_at":"2026-01-02T03:04:05.120Z","updated_by":"t"},"#,
+                r#"{"path":"a/6.md","body":"","version":1,"updated_at":"2026-01-02T03:04:05.123400Z","updated_by":"t"},"#,
+                r#"{"path":"a/9.md","body":"","version":1,"updated_at":"2026-01-02T03:04:05.123456789+00:00","updated_by":"t"}]}"#
+            ),
+        )
+        .unwrap();
+        let read = DiskCache::open(tmp.0.clone())
+            .unwrap()
+            .read()
+            .unwrap()
+            .unwrap();
+        let at = |nanos| Timestamp::constant(1_767_323_045, nanos);
+        assert_eq!(read.hw, Some(at(123_456_789)));
+        assert_eq!(
+            read.notes.iter().map(|n| n.updated_at).collect::<Vec<_>>(),
+            [at(0), at(120_000_000), at(123_400_000), at(123_456_789)]
+        );
     }
 
     #[cfg(unix)]

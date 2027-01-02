@@ -611,7 +611,8 @@ fn note_of(v: NoteView) -> Note {
     }
 }
 
-/// A filter back to its wire strings.
+/// A filter back to its wire strings. A time is sent as RFC 3339 in UTC ending
+/// in `Z` (0.13 sent `+00:00`); a server of either version reads it.
 fn filter_json(f: &Filter) -> Value {
     let op = serde_json::to_value(f.op).unwrap_or_default();
     json!({
@@ -619,7 +620,7 @@ fn filter_json(f: &Filter) -> Value {
         "op": op,
         "value": match &f.value {
             FilterValue::Text(s) => s.clone(),
-            FilterValue::Time(t) => t.to_rfc3339(),
+            FilterValue::Time(t) => t.to_string(),
         },
     })
 }

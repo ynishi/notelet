@@ -149,7 +149,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use jiff::Timestamp;
 use notelet_core::{CoreError, NoteService, Space};
 
 use self::include::Select;
@@ -375,7 +375,7 @@ async fn run(
                 &mut memory,
                 &file,
                 connected,
-                Utc::now(),
+                Timestamp::now(),
                 &stop,
                 &mut *out,
             )

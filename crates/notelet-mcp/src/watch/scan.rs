@@ -8,7 +8,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use notelet_core::domain::sha256_hex;
 use notelet_core::{CoreError, History, NotePath, NoteService};
 
@@ -339,7 +339,7 @@ struct Round<'a> {
     refused: &'a mut Refusals,
     file: &'a RecordFile,
     target: &'a dyn Target,
-    now: DateTime<Utc>,
+    now: Timestamp,
     out: &'a mut (dyn Write + Send),
     tally: Tally,
     /// The record differs from what this round found.
@@ -639,7 +639,7 @@ impl Round<'_> {
         let tally = self.tally.clone();
         let due = match &self.record.last {
             Some(last) => {
-                last.tally != tally || (self.now - last.at).num_seconds() >= QUIET_SAVE_SECS
+                last.tally != tally || self.now.duration_since(last.at).as_secs() >= QUIET_SAVE_SECS
             }
             None => true,
         };
@@ -780,7 +780,7 @@ pub async fn round(
     memory: &mut Memory,
     file: &RecordFile,
     target: &dyn Target,
-    now: DateTime<Utc>,
+    now: Timestamp,
     stop: &tokio::sync::watch::Receiver<bool>,
     out: &mut (dyn Write + Send),
 ) -> anyhow::Result<RoundEnd> {

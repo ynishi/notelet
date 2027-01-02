@@ -175,7 +175,7 @@ pub(crate) type Clock = Arc<dyn Fn() -> UnixTime + Send + Sync>;
 
 /// The system clock.
 fn system_clock() -> UnixTime {
-    UnixTime::from_secs(chrono::Utc::now().timestamp())
+    UnixTime::from_secs(jiff::Timestamp::now().as_second())
 }
 
 /// Prefixes always offered on `/ui/`, whether or not anything is under them
@@ -852,7 +852,7 @@ async fn tree(
                 r#"<tr><td><a href="{base}/note/{0}">{0}</a></td><td class="n">{1}</td><td>{2}</td></tr>"#,
                 escape(m.path.as_str()),
                 m.size,
-                m.updated_at.format("%Y-%m-%d %H:%M:%S UTC"),
+                m.updated_at.strftime("%Y-%m-%d %H:%M:%S UTC"),
                 base = scope.base,
             ));
         }
@@ -880,7 +880,7 @@ async fn note(scope: Scope, Path((_space, path)): Path<(String, String)>) -> Res
         crumbs = crumbs(&scope, path),
         path = escape(path),
         version = n.version,
-        updated = n.updated_at.format("%Y-%m-%d %H:%M:%S UTC"),
+        updated = n.updated_at.strftime("%Y-%m-%d %H:%M:%S UTC"),
         size = n.body.len(),
         by = escape(&n.updated_by),
         whole = escape(&note_ref(path, n.version)),
@@ -963,7 +963,7 @@ async fn search(scope: Scope, Query(sq): Query<SearchQuery>) -> Response {
             body.push_str(&format!(
                 r#"<li><a href="{base}/note/{0}">{0}</a> <span class="meta">{1}</span><pre>{2}</pre></li>"#,
                 escape(h.path.as_str()),
-                h.updated_at.format("%Y-%m-%d %H:%M:%S UTC"),
+                h.updated_at.strftime("%Y-%m-%d %H:%M:%S UTC"),
                 escape(&h.snippet),
                 base = scope.base,
             ));

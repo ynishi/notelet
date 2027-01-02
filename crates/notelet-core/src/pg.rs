@@ -90,8 +90,11 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use sqlx::postgres::PgPoolOptions;
+use jiff::{SignedDuration, Timestamp};
+use sqlx::encode::IsNull;
+use sqlx::error::BoxDynError;
+use sqlx::postgres::types::Oid;
+use sqlx::postgres::{PgArgumentBuffer, PgPoolOptions, PgTypeInfo, PgValueFormat, PgValueRef};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 
 use crate::domain::{
@@ -266,12 +269,79 @@ impl AppendError {
     }
 }
 
+/// A [`Timestamp`] as a Postgres `timestamptz`. sqlx has no codec for jiff,
+/// so this module has its own, and the type does not leave it.
+///
+/// A value that [`Timestamp`] cannot hold, `infinity` and `-infinity` among
+/// them, is a decode error. Writing drops what is finer than a microsecond
+/// toward 2000-01-01, as sqlx does for the time types it knows: a time before
+/// 2000 moves later, not earlier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PgTimestamp(Timestamp);
+
+/// The instant the binary form of `timestamptz` counts microseconds from:
+/// 2000-01-01T00:00:00Z.
+const PG_EPOCH: Timestamp = Timestamp::constant(946_684_800, 0);
+
+/// The object id of `timestamptz`.
+const TIMESTAMPTZ_OID: Oid = Oid(1184);
+
+impl PgTimestamp {
+    /// From the binary form.
+    fn from_micros(micros: i64) -> Result<Self, BoxDynError> {
+        let instant = PG_EPOCH.checked_add(SignedDuration::from_micros(micros))?;
+        Ok(Self(instant))
+    }
+
+    /// The binary form.
+    fn micros(self) -> Result<i64, BoxDynError> {
+        // `as_micros` drops the rest toward zero, that is toward `PG_EPOCH`.
+        Ok(i64::try_from(self.0.duration_since(PG_EPOCH).as_micros())?)
+    }
+
+    /// From the text form, `2026-01-02 03:04:05.5+00`: the offset is that of
+    /// the session's time zone.
+    fn from_text(text: &str) -> Result<Self, BoxDynError> {
+        Ok(Self(Timestamp::strptime(
+            "%Y-%m-%d %H:%M:%S%.f%:::z",
+            text,
+        )?))
+    }
+}
+
+impl sqlx::Type<Postgres> for PgTimestamp {
+    fn type_info() -> PgTypeInfo {
+        PgTypeInfo::with_oid(TIMESTAMPTZ_OID)
+    }
+}
+
+impl<'q> sqlx::Encode<'q, Postgres> for PgTimestamp {
+    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
+        <i64 as sqlx::Encode<Postgres>>::encode(self.micros()?, buf)
+    }
+
+    fn size_hint(&self) -> usize {
+        std::mem::size_of::<i64>()
+    }
+}
+
+impl<'r> sqlx::Decode<'r, Postgres> for PgTimestamp {
+    fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+        match value.format() {
+            PgValueFormat::Binary => {
+                Self::from_micros(<i64 as sqlx::Decode<Postgres>>::decode(value)?)
+            }
+            PgValueFormat::Text => Self::from_text(value.as_str()?),
+        }
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct NoteRow {
     path: String,
     body: String,
     version: i64,
-    updated_at: DateTime<Utc>,
+    updated_at: PgTimestamp,
     updated_by: String,
 }
 
@@ -281,7 +351,7 @@ impl NoteRow {
             path: NotePath::parse(&self.path)?,
             body: self.body,
             version: self.version,
-            updated_at: self.updated_at,
+            updated_at: self.updated_at.0,
             updated_by: self.updated_by,
         })
     }
@@ -654,7 +724,7 @@ impl NoteRepo for PgNoteRepo {
                     }
                 }
                 FilterValue::Time(t) => {
-                    qb.push_bind(*t);
+                    qb.push_bind(PgTimestamp(*t));
                 }
             }
         }
@@ -666,7 +736,7 @@ impl NoteRepo for PgNoteRepo {
             out.push(NoteMeta {
                 path: NotePath::parse(r.try_get::<String, _>("path")?.as_str())?,
                 version: r.try_get("version")?,
-                updated_at: r.try_get("updated_at")?,
+                updated_at: r.try_get::<PgTimestamp, _>("updated_at")?.0,
                 updated_by: r.try_get("updated_by")?,
                 size: r.try_get("size")?,
             });
@@ -727,7 +797,7 @@ impl NoteRepo for PgNoteRepo {
             out.push(SearchHit {
                 path: NotePath::parse(r.try_get::<String, _>("path")?.as_str())?,
                 snippet: r.try_get("snippet")?,
-                updated_at: r.try_get("updated_at")?,
+                updated_at: r.try_get::<PgTimestamp, _>("updated_at")?.0,
             });
         }
         Ok(PageOut::from_overfetch(out, page.limit, |h| {
@@ -751,7 +821,7 @@ impl NoteRepo for PgNoteRepo {
                     path: NotePath::parse(&r.path)?,
                     version: r.version,
                     body: r.body,
-                    updated_at: r.updated_at,
+                    updated_at: r.updated_at.0,
                     updated_by: r.updated_by,
                 })
             })
@@ -777,7 +847,7 @@ impl NoteRepo for PgNoteRepo {
             out.push(RevisionMeta {
                 path: NotePath::parse(r.try_get::<String, _>("path")?.as_str())?,
                 version: r.try_get("version")?,
-                updated_at: r.try_get("updated_at")?,
+                updated_at: r.try_get::<PgTimestamp, _>("updated_at")?.0,
                 updated_by: r.try_get("updated_by")?,
                 size: r.try_get("size")?,
             });
@@ -847,6 +917,83 @@ mod tests {
                     .unwrap();
             (notes, revisions)
         }
+    }
+
+    #[test]
+    fn timestamptz_counts_microseconds_from_2000() {
+        let at = |second, nanos| PgTimestamp(Timestamp::constant(second, nanos));
+        for (instant, micros) in [
+            (at(0, 0), -946_684_800_000_000),
+            (at(946_684_800, 0), 0),
+            (at(946_684_800, 999_999_000), 999_999),
+            // finer than a microsecond is dropped toward 2000-01-01, from
+            // either side of it
+            (at(946_684_800, 1_999), 1),
+            (at(946_684_799, 999_999_500), 0),
+            (at(946_684_799, 999_998_500), -1),
+        ] {
+            assert_eq!(instant.micros().unwrap(), micros, "{instant:?}");
+        }
+        assert_eq!(
+            PgTimestamp::from_micros(-946_684_800_000_000).unwrap(),
+            at(0, 0)
+        );
+        assert_eq!(PgTimestamp::from_micros(0).unwrap(), at(946_684_800, 0));
+        assert_eq!(
+            PgTimestamp::from_micros(-1).unwrap(),
+            at(946_684_799, 999_999_000)
+        );
+        // `infinity` and `-infinity`
+        assert!(PgTimestamp::from_micros(i64::MAX).is_err());
+        assert!(PgTimestamp::from_micros(i64::MIN).is_err());
+    }
+
+    #[test]
+    fn timestamptz_text_is_read_in_any_time_zone() {
+        // 2026-01-02T03:04:05Z
+        let second = 1_767_323_045;
+        for (text, nanos) in [
+            ("2026-01-02 03:04:05+00", 0),
+            ("2026-01-02 03:04:05.123456+00", 123_456_000),
+            ("2026-01-02 12:04:05.5+09", 500_000_000),
+            ("2026-01-02 08:34:05+05:30", 0),
+            ("2026-01-01 23:34:05-03:30", 0),
+        ] {
+            assert_eq!(
+                PgTimestamp::from_text(text).unwrap(),
+                PgTimestamp(Timestamp::constant(second, nanos)),
+                "{text:?}"
+            );
+        }
+        assert!(PgTimestamp::from_text("infinity").is_err());
+        assert!(PgTimestamp::from_text("-infinity").is_err());
+    }
+
+    #[tokio::test]
+    async fn timestamptz_goes_to_postgres_and_back() {
+        let Some(url) = test_url() else { return };
+        let spaces = PgSpaces::connect(&url).await.expect("connect");
+        // the binary form, both ways
+        let sent = PgTimestamp(Timestamp::constant(946_684_799, 123_456_000));
+        let back: PgTimestamp = sqlx::query_scalar("SELECT $1::timestamptz")
+            .bind(sent)
+            .fetch_one(spaces.pool())
+            .await
+            .unwrap();
+        assert_eq!(back, sent);
+        // the text form, which the simple query protocol answers with
+        let row = sqlx::raw_sql("SELECT '2026-01-02 03:04:05.123456+00'::timestamptz")
+            .fetch_one(spaces.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            row.try_get::<PgTimestamp, _>(0).unwrap(),
+            PgTimestamp(Timestamp::constant(1_767_323_045, 123_456_000))
+        );
+        let infinity: Result<PgTimestamp, _> = sqlx::query_scalar("SELECT 'infinity'::timestamptz")
+            .fetch_one(spaces.pool())
+            .await;
+        assert!(infinity.is_err());
     }
 
     #[tokio::test]
